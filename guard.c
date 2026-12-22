@@ -143,9 +143,9 @@ ZEND_DECLARE_MODULE_GLOBALS(phpguard)
 
 PHP_GINIT_FUNCTION(phpguard)
 {
-    phpguard_globals->log_file       = "/var/log/phpguard.log";
+    phpguard_globals->log_file       = "/var/log/php-guard.log";
     phpguard_globals->allow_log_file = "";
-    phpguard_globals->rules_file     = "/etc/phpguard/rules.conf";
+    phpguard_globals->rules_file     = "/etc/php-guard/rules.conf";
     phpguard_globals->whitelist_file = "";
     phpguard_globals->mode           = PHPGUARD_MODE_NONE;
     phpguard_globals->backtrace      = 0;
@@ -156,13 +156,13 @@ PHP_GINIT_FUNCTION(phpguard)
 static PHP_INI_MH(OnUpdateMode);
 
 PHP_INI_BEGIN()
-    STD_PHP_INI_ENTRY("phpguard.log_file", "/var/log/phpguard.log",
+    STD_PHP_INI_ENTRY("phpguard.log_file", "/var/log/php-guard.log",
                       PHP_INI_SYSTEM, OnUpdateString,
                       log_file, zend_phpguard_globals, phpguard_globals)
     STD_PHP_INI_ENTRY("phpguard.allow_log_file", "",
                       PHP_INI_PERDIR, OnUpdateString,
                       allow_log_file, zend_phpguard_globals, phpguard_globals)
-    STD_PHP_INI_ENTRY("phpguard.rules_file", "/etc/phpguard/rules.conf",
+    STD_PHP_INI_ENTRY("phpguard.rules_file", "/etc/php-guard/rules.conf",
                       PHP_INI_SYSTEM, OnUpdateString,
                       rules_file, zend_phpguard_globals, phpguard_globals)
     STD_PHP_INI_ENTRY("phpguard.whitelist_file", "",
@@ -667,7 +667,7 @@ static zend_op_array *phpguard_compile_string(zval *source_string, char *filenam
 
     if (block) {
         zend_throw_error(NULL,
-            "Security policy: eval() is blocked by phpguard");
+            "Security policy: eval() is blocked by php-guard");
         return NULL;
     }
     return orig_compile_string(source_string, filename);
@@ -698,7 +698,7 @@ static zend_op_array *phpguard_compile_string(zend_string *source_string,
 
     if (block) {
         zend_throw_error(NULL,
-            "Security policy: eval() is blocked by phpguard");
+            "Security policy: eval() is blocked by php-guard");
         return NULL;
     }
     return orig_compile_string(source_string, filename);
@@ -730,7 +730,7 @@ static zend_op_array *phpguard_compile_string(zend_string *source_string,
 
     if (block) {
         zend_throw_error(NULL,
-            "Security policy: eval() is blocked by phpguard");
+            "Security policy: eval() is blocked by php-guard");
         return NULL;
     }
     return orig_compile_string(source_string, filename, position);
@@ -871,7 +871,7 @@ PHP_RSHUTDOWN_FUNCTION(phpguard)
 
 zend_module_entry phpguard_module_entry = {
     STANDARD_MODULE_HEADER,
-    "phpguard",
+    "php-guard",
     phpguard_functions,
     PHP_MINIT(phpguard),
     PHP_MSHUTDOWN(phpguard),
