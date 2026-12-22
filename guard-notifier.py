@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""phpguard-wecom-notifier v1.5 — routing + dedup + rate-limit + drop logging."""
+"""php-guard-wecom-notifier v1.5 — routing + dedup + rate-limit + drop logging."""
 import os, sys, json, time, queue, signal, threading, subprocess
 import urllib.request, urllib.error
 from dataclasses import dataclass
@@ -7,7 +7,7 @@ from dataclasses import dataclass
 WECOM_URL_BLOCK  = os.environ.get("WECOM_URL_BLOCK", "")
 WECOM_URL_ALLOW  = os.environ.get("WECOM_URL_ALLOW", "")
 WECOM_URL_LOG    = os.environ.get("WECOM_URL_LOG", "")
-LOG_FILE         = os.environ.get("PHPGUARD_LOG", "/var/log/phpguard.log")
+LOG_FILE         = os.environ.get("PHPGUARD_LOG", "/var/log/php-guard.log")
 MIN_ACTION       = os.environ.get("MIN_ACTION", "BLOCK").upper()
 ALLOW_FUNCS      = set(f.strip() for f in
                        os.environ.get("ALLOW_FUNC_FILTER", "").split(",") if f.strip())
