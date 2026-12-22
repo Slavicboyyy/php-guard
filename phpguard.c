@@ -502,57 +502,182 @@ typedef void (*zif_handler)(INTERNAL_FUNCTION_PARAMETERS);
 static zif_handler  orig_handlers[10];
 static const char  *hooked_names[10];
 
-static void phpguard_hook_generic(INTERNAL_FUNCTION_PARAMETERS,
-                                  const char *func_name,
-                                  zif_handler orig_handler)
+static zend_string *phpguard_build_args_str(zend_execute_data *execute_data)
 {
-    /* Fast path: if mode is none/disabled, do nothing and call original */
-    if (PHPGUARD_G(mode) == PHPGUARD_MODE_NONE) {
-        if (orig_handler) orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    smart_str buf = {0};
+    uint32_t argc = ZEND_CALL_NUM_ARGS(execute_data);
+
+    for (uint32_t i = 0; i < argc; i++) {
+        if (i > 0) {
+            smart_str_appendl(&buf, ", ", 2);
+        }
+
+        zval *arg = ZEND_CALL_ARG(execute_data, i + 1);
+        ZVAL_DEREF(arg);
+
+        switch (Z_TYPE_P(arg)) {
+            case IS_STRING:
+                smart_str_append(&buf, Z_STR_P(arg));
+                break;
+            case IS_LONG:
+                smart_str_append_long(&buf, Z_LVAL_P(arg));
+                break;
+            case IS_DOUBLE:
+                smart_str_append_double(&buf, Z_DVAL_P(arg),
+                                        (int) PG(serialize_precision), 1);
+                break;
+            case IS_TRUE:
+                smart_str_appendl(&buf, "true", 4);
+                break;
+            case IS_FALSE:
+                smart_str_appendl(&buf, "false", 5);
+                break;
+            case IS_NULL:
+                smart_str_appendl(&buf, "null", 4);
+                break;
+            case IS_ARRAY:
+                smart_str_appendl(&buf, "<array>", 7);
+                break;
+            case IS_OBJECT:
+                smart_str_appendl(&buf, "<object>", 8);
+                break;
+            case IS_REFERENCE:
+                smart_str_appendl(&buf, "<reference>", 11);
+                break;
+            default:
+                smart_str_appendl(&buf, "<value>", 7);
+                break;
+        }
+    }
+
+    smart_str_0(&buf);
+    return buf.s ? buf.s : ZSTR_EMPTY_ALLOC();
+}
+
+static void phpguard_hook_generic(
+    INTERNAL_FUNCTION_PARAMETERS,
+    const char *func_name,
+    zif_handler orig_handler
+)
+{
+    /* ---------------------------------------------------------------
+     * NONE / DISABLED: run the original handler untouched, no logging.
+     * --------------------------------------------------------------- */
+    if (PHPGUARD_G(mode) == PHPGUARD_MODE_DISABLED ||
+        PHPGUARD_G(mode) == PHPGUARD_MODE_NONE) {
+        orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
 
+    /* ---------------------------------------------------------------
+     * Build args_str safely.
+     *
+     * The previous code used zval_get_string() on each argument, which
+     * in PHP 7.4/8.x emits "Array to string conversion" for IS_ARRAY
+     * and "Object of class ... could not be converted to string" for
+     * IS_OBJECT.  We switch on the type instead and never ask PHP to
+     * coerce an array or object into a string.
+     * --------------------------------------------------------------- */
     smart_str args = {0};
-    uint32_t argc = ZEND_NUM_ARGS();
+    uint32_t argc = ZEND_CALL_NUM_ARGS(execute_data);
 
-    if (argc > 0) {
-        zval *zargs = emalloc(argc * sizeof(zval));
-        if (zend_get_parameters_array_ex(argc, zargs) == SUCCESS) {
-            for (uint32_t i = 0; i < argc; i++) {
-                zend_string *s = zval_get_string(&zargs[i]);
-                if (s) {
-                    if (i > 0) smart_str_appendl(&args, ", ", 2);
-                    smart_str_append(&args, s);
-                    zend_string_release(s);
-                }
-            }
+    for (uint32_t i = 0; i < argc; i++) {
+        if (i > 0) {
+            smart_str_appendl(&args, ", ", 2);
         }
-        efree(zargs);
+
+        zval *arg = ZEND_CALL_ARG(execute_data, i + 1);
+        ZVAL_DEREF(arg);
+
+        switch (Z_TYPE_P(arg)) {
+            case IS_STRING:
+                smart_str_append(&args, Z_STR_P(arg));
+                break;
+            case IS_LONG:
+                smart_str_append_long(&args, Z_LVAL_P(arg));
+                break;
+            case IS_DOUBLE:
+                smart_str_append_double(&args, Z_DVAL_P(arg),
+                                        (int) PG(serialize_precision), 1);
+                break;
+            case IS_TRUE:
+                smart_str_appendl(&args, "true", 4);
+                break;
+            case IS_FALSE:
+                smart_str_appendl(&args, "false", 5);
+                break;
+            case IS_NULL:
+                smart_str_appendl(&args, "null", 4);
+                break;
+            case IS_ARRAY:
+                smart_str_appendl(&args, "<array>", 7);
+                break;
+            case IS_OBJECT:
+                smart_str_appendl(&args, "<object>", 8);
+                break;
+            case IS_REFERENCE:
+                smart_str_appendl(&args, "<reference>", 11);
+                break;
+            default:
+                smart_str_appendl(&args, "<value>", 7);
+                break;
+        }
     }
+
     smart_str_0(&args);
     const char *args_str = args.s ? ZSTR_VAL(args.s) : "";
 
+    /* ---------------------------------------------------------------
+     * Evaluate the rule engine.
+     *
+     * phpguard_check_block() returns 1 if the call must be blocked,
+     * 0 otherwise.  The out-parameter `rule` points at the matching
+     * rule text (a static or rules-owned string, never owned by the
+     * caller), or "" when nothing matched.
+     * --------------------------------------------------------------- */
     const char *rule = "";
     int block = phpguard_check_block(func_name, args_str, &rule);
-    const char *action = phpguard_action_for(block);
 
+    /* LOG mode never blocks, regardless of rule match. */
+    if (PHPGUARD_G(mode) == PHPGUARD_MODE_LOG) {
+        block = 0;
+    }
+
+    const char *action = block ? "BLOCK" : "LOG";
+
+    /* Main log line — always written to log_file. */
     phpguard_write_log(PHPGUARD_G(log_file), action, rule,
                        func_name, args_str, execute_data, NULL, 0);
 
-    if (!block && PHPGUARD_G(mode) != PHPGUARD_MODE_LOG &&
+    /* In block_pattern mode, a non-blocked call that matched a rule was
+     * whitelisted; log it to allow_log_file as well. */
+    if (!block && rule && *rule &&
+        PHPGUARD_G(mode) == PHPGUARD_MODE_BLOCK_PATTERN &&
         PHPGUARD_G(allow_log_file) && *PHPGUARD_G(allow_log_file)) {
         phpguard_write_log(PHPGUARD_G(allow_log_file), "ALLOW", rule,
                            func_name, args_str, execute_data, NULL, 0);
     }
 
-    if (args.s) zend_string_release(args.s);
+    /* Release args_str's owning zend_string before either branching.
+     * Neither branch reads args_str after this point. */
+    if (args.s) {
+        zend_string_release(args.s);
+    }
 
+    /* ---------------------------------------------------------------
+     * Blocked path — log already emitted above, now throw and return.
+     * --------------------------------------------------------------- */
     if (block) {
         zend_throw_error(NULL,
-            "Security policy: function '%s' is blocked by phpguard", func_name);
+            "phpguard: %s() blocked by rule '%s'",
+            func_name, (rule && *rule) ? rule : "(block)");
         RETURN_THROWS();
     }
-    if (orig_handler) orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+
+    /* ---------------------------------------------------------------
+     * Allowed path — invoke the original handler.
+     * --------------------------------------------------------------- */
+    orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
 }
 
 #define DEFINE_HOOK(name, idx) \
