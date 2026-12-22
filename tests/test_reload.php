@@ -9,7 +9,7 @@ function check(string $desc, bool $ok) {
     else     { echo "FAIL: $desc\n"; $failed++; }
 }
 
-$rules_path = ini_get('phpguard.rules_file');
+$rules_path = ini_get('guard.rules_file');
 if (!$rules_path) {
     echo "FAIL: phpguard.rules_file not set\n";
     exit(1);
