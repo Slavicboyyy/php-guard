@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""phpguard-wecom-notifier v1.5 — routing + dedup + rate-limit + drop logging."""
+import os, sys, json, time, queue, signal, threading, subprocess
+import urllib.request, urllib.error
+from dataclasses import dataclass
+
+WECOM_URL_BLOCK  = os.environ.get("WECOM_URL_BLOCK", "")
+WECOM_URL_ALLOW  = os.environ.get("WECOM_URL_ALLOW", "")
+WECOM_URL_LOG    = os.environ.get("WECOM_URL_LOG", "")
+LOG_FILE         = os.environ.get("PHPGUARD_LOG", "/var/log/phpguard.log")
+MIN_ACTION       = os.environ.get("MIN_ACTION", "BLOCK").upper()
+ALLOW_FUNCS      = set(f.strip() for f in
+                       os.environ.get("ALLOW_FUNC_FILTER", "").split(",") if f.strip())
+DEDUP_WINDOW     = float(os.environ.get("DEDUP_WINDOW", "300"))
+BATCH_WINDOW     = float(os.environ.get("BATCH_WINDOW", "15"))
+BATCH_MAX        = int(os.environ.get("BATCH_MAX", "30"))
+RATE_LIMIT       = int(os.environ.get("RATE_LIMIT_PER_MIN", "18"))
+MAX_CONTENT      = int(os.environ.get("MAX_CONTENT", "3800"))
+
+if not WECOM_URL_BLOCK:
+    print("FATAL: WECOM_URL_BLOCK not set", file=sys.stderr); sys.exit(2)
+
+@dataclass
+class Event:
+    ts: str; pid: str; rid: str; ip: str; host: str; uri: str
+    method: str; ua: str; func: str; args: str; file: str; line: str
+    action: str; rule: str = ""; backtrace: str = ""
+
+def parse_line(line: str):
+    line = line.rstrip("\r\n")
+    if not line.startswith("["):
+        return None
+    parts = line.split(" | ")
+    if len(parts) != 12:
+        return None
+    try:
+        ts = parts[0][1:-1]
+        pid, rid = parts[1], parts[2]
+        ip, host, uri, meth, ua, func, args = parts[3:10]
+        fl = parts[10]
+        f, ln = fl.rsplit(":", 1) if ":" in fl else (fl, "?")
+        ar = parts[11].split("\t")
+        action = ar[0] if len(ar) > 0 else ""
+        rule   = ar[1] if len(ar) > 1 else ""
+        bt     = ar[2] if len(ar) > 2 else ""
+        return Event(ts, pid, rid, ip, host, uri, meth, ua,
+                     func, args, f, ln, action, rule, bt)
+    except Exception:
+        return None
+
+_ORDER = {"LOG": 0, "ALLOW": 1, "BLOCK": 2}
+def passes_min(e: Event) -> bool:
+    return _ORDER.get(e.action, 0) >= _ORDER.get(MIN_ACTION, 2)
+
+def route(e: Event):
+    if e.action == "BLOCK":
+        return WECOM_URL_BLOCK or None
+    if e.action == "ALLOW":
+        if not WECOM_URL_ALLOW:
+            return None
+        if ALLOW_FUNCS and e.func not in ALLOW_FUNCS:
+            return None
+        return WECOM_URL_ALLOW
+    if e.action == "LOG":
+        return WECOM_URL_LOG or None
+    return None
+
+def truncate(s: str, n: int) -> str:
+    if len(s.encode("utf-8")) <= n:
+        return s
+    return s.encode("utf-8")[:n].decode("utf-8", errors="ignore") + "\n…(truncated)"
+
+def format_batch(events):
+    lines = [f"**phpguard** — {sum(c for _, c in events)} events"]
+    for e, cnt in events:
+        icon = {"BLOCK": "🛑", "ALLOW": "✅", "LOG": "📝"}.get(e.action, "•")
+        lines.append(f"\n{icon} **{e.action}** `{e.func}` from `{e.ip}` × {cnt}")
+        lines.append(f"> `{e.method} {e.uri}`")
+        lines.append(f"> args: `{e.args[:140]}`")
+        if e.rule:
+            lines.append(f"> rule: `{e.rule[:140]}`")
+        if e.backtrace:
+            lines.append(f"> bt: `{e.backtrace[:200]}`")
+        lines.append(f"> @ `{e.file}:{e.line}` | pid={e.pid} rid={e.rid}")
+    return truncate("\n".join(lines), MAX_CONTENT)
+
+def send_wecom(url: str, content: str) -> bool:
+    payload = json.dumps({
+        "msgtype": "markdown",
+        "markdown": {"content": content}
+    }).encode()
+    req = urllib.request.Request(
+        url, data=payload,
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.loads(r.read().decode())
+        errcode = data.get("errcode")
+        if errcode != 0:
+            print(f"[wecom] errcode={errcode} errmsg={data.get('errmsg')}",
+                  file=sys.stderr)
+            if errcode == 45009:
+                print("[wecom] rate limit hit — sleeping 60s", file=sys.stderr)
+                time.sleep(60)
+            return False
+        return True
+    except urllib.error.HTTPError as ex:
+        print(f"[wecom] HTTP {ex.code}: {ex.read()[:200]!r}", file=sys.stderr)
+        return False
+    except Exception as ex:
+        print(f"[wecom] {ex}", file=sys.stderr)
+        return False
+
+def reader(q: queue.Queue, stop: threading.Event):
+    drop_count = 0
+    last_drop_log = 0.0
+    while not stop.is_set():
+        proc = subprocess.Popen(
+            ["tail", "-F", "-n", "0", LOG_FILE],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, bufsize=1)
+        try:
+            for line in proc.stdout:
+                if stop.is_set(): break
+                try:
+                    q.put_nowait(line)
+                except queue.Full:
+                    drop_count += 1
+                    now = time.time()
+                    if now - last_drop_log >= 10.0:  # rate-limit the warning
+                        print(f"[notifier] queue full — dropped {drop_count} event(s) so far",
+                              file=sys.stderr)
+                        last_drop_log = now
+        finally:
+            proc.terminate()
+            try: proc.wait(timeout=2)
+            except Exception: proc.kill()
+        if not stop.is_set(): time.sleep(1)
+
+def dedup_key(e: Event):
+    return (e.func, e.ip, e.rule, e.action)
+
+def main():
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT,  lambda *_: stop.set())
+
+    q: queue.Queue = queue.Queue(maxsize=10000)
+    threading.Thread(target=reader, args=(q, stop), daemon=True).start()
+
+    batch = {}
+    last_sent = {}
+    last_flush = time.time()
+    min_interval = 60.0 / max(RATE_LIMIT, 1)
+
+    while not stop.is_set():
+        now = time.time()
+        if batch and (len(batch) >= BATCH_MAX or
+                      now - last_flush >= BATCH_WINDOW):
+            items = list(batch.values())
+            batch.clear()
+            by_url = {}
+            for e, cnt in items:
+                url = route(e)
+                if url:
+                    by_url.setdefault(url, []).append((e, cnt))
+            for url, group in by_url.items():
+                if send_wecom(url, format_batch(group)):
+                    for e, _ in group:
+                        last_sent[dedup_key(e)] = time.time()
+                    time.sleep(min_interval)
+            last_flush = time.time()
+            continue
+
+        try:
+            line = q.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        e = parse_line(line)
+        if not e or not passes_min(e) or not route(e):
+            continue
+        key = dedup_key(e)
+        if key in last_sent and now - last_sent[key] < DEDUP_WINDOW:
+            if key in batch:
+                batch[key][1] += 1
+            continue
+        if key in batch:
+            batch[key][1] += 1
+        else:
+            batch[key] = [e, 1]
+
+if __name__ == "__main__":
+    main()

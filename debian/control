@@ -1,0 +1,18 @@
+Source: phpguard
+Section: php
+Priority: optional
+Maintainer: Wieslaw Golec <wieslawgolec@crazysales.com.au>
+Build-Depends: debhelper-compat (= 13),
+               php8.6-dev | php-dev,
+               dh-php
+Standards-Version: 4.6.2
+
+Package: phpguard8.6
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends},
+         php8.6-common | php8.6-cli
+Description: PHP security guard extension (for PHP 8.6)
+ Hooks dangerous functions (exec, system, eval, ...) and blocks
+ calls matching POSIX ERE rules from /etc/phpguard/rules.conf.
+ . 
+ Supports PHP 7.0–8.7. This package is built for PHP 8.6.
