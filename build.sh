@@ -27,16 +27,16 @@ build_for() {
     echo "=== Building for PHP ${ver} ==="
     rm -rf "$bdir"
     mkdir -p "$bdir"
-    cp "${SRC_DIR}/phpguard.c" "${SRC_DIR}/config.m4" "$bdir/"
+    cp "${SRC_DIR}/guard.c" "${SRC_DIR}/config.m4" "$bdir/"
 
     (
         cd "$bdir"
         "$phpize"
-        ./configure --with-php-config="$phpconfig" --enable-phpguard
+        ./configure --with-php-config="$phpconfig" --enable-php-guard
         make -j"$(nproc)"
     )
 
-    echo "OK: ${bdir}/modules/phpguard.so"
+    echo "OK: ${bdir}/modules/php-guard.so"
 }
 
 main() {
