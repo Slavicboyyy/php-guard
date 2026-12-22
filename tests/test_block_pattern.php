@@ -4,7 +4,7 @@
 //   -d phpguard.rules_file=<pattern rules>
 //   -d phpguard.whitelist_file=<whitelist>
 $passed = 0; $failed = 0;
-function check(string $desc, bool $ok): void {
+function check(string $desc, bool $ok) {
     global $passed, $failed;
     if ($ok) { echo "PASS: $desc\n"; $passed++; }
     else     { echo "FAIL: $desc\n"; $failed++; }

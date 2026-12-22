@@ -3,7 +3,7 @@
 //   -d phpguard.mode=block_pattern
 //   -d phpguard.rules_file=<path that this test may mutate>
 $passed = 0; $failed = 0;
-function check(string $desc, bool $ok): void {
+function check(string $desc, bool $ok) {
     global $passed, $failed;
     if ($ok) { echo "PASS: $desc\n"; $passed++; }
     else     { echo "FAIL: $desc\n"; $failed++; }
