@@ -91,40 +91,44 @@ jobs:
       - name: Functional tests (with gdb backtrace on crash)
         run: |
           set +e
-
-          # Runs "$@" normally; on non-zero exit, re-runs under gdb and prints bt full.
+          
           run_with_gdb() {
             local label="$1"; shift
-            echo "::group::Smoke test: $label"
-            "$@" 2>&1 | tee /tmp/smoke.log
+            echo "::group::Functional test: $label"
+            "$@" 2>&1 | tee /tmp/functional.log
             local code=${PIPESTATUS[0]}
             echo "--- exit code: $code ---"
             echo "::endgroup::"
-
+          
             if [ "$code" -ne 0 ]; then
-            echo "::group::gdb backtrace: $label (exit=$code)"
-            USE_ZEND_ALLOC=0 ZEND_DONT_UNLOAD_MODULES=1 \
-            gdb --batch \
-            -ex "set pagination off" \
-            -ex "set print frame-arguments all" \
-            -ex "run" \
-            -ex "bt full" \
-            -ex "info registers" \
-            -ex "x/16i \$pc" \
-            -ex "quit" \
-            --args "$@" 2>&1 || true
-            echo "::endgroup::"
+              echo "::group::gdb backtrace: $label (exit=$code)"
+              USE_ZEND_ALLOC=0 ZEND_DONT_UNLOAD_MODULES=1 \
+                gdb --batch \
+                  -ex "set pagination off" \
+                  -ex "set print frame-arguments all" \
+                  -ex "run" \
+                  -ex "bt full" \
+                  -ex "info registers" \
+                  -ex "x/16i \$pc" \
+                  -ex "quit" \
+                  --args "$@" 2>&1 || true
+              echo "::endgroup::"
             fi
             return "$code"
           }
-
+          
+          # 1) Module loads cleanly
           run_with_gdb "php -m" \
-          php -d extension=./modules/phpguard.so -m \
-              -d phpguard.mode=log \
-              -d phpguard.log_file=/tmp/phpguard-test.log \
-              tests/functional.php
+            php -d extension=./modules/phpguard.so -m
           RC_M=$?
-
-          echo "=== Result: php -m exit=$RC_M, php -r exit=$RC_R ==="
-          # Fail the job if either test failed.
-          [ "$RC_M" -eq 0 ] && [ "$RC_R" -eq 0 ]
+          
+          # 2) Functional tests actually run (NO -m here!)
+          run_with_gdb "functional tests" \
+            php -d extension=./modules/phpguard.so \
+                -d phpguard.mode=log \
+                -d phpguard.log_file=/tmp/phpguard-test.log \
+                tests/functional.php
+          RC_F=$?
+          
+          echo "=== Result: php -m exit=$RC_M, functional tests exit=$RC_F ==="
+          [ "$RC_M" -eq 0 ] && [ "$RC_F" -eq 0 ]
