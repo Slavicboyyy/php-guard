@@ -11,13 +11,13 @@ function check(string $desc, bool $ok) {
 
 $rules_path = ini_get('guard.rules_file');
 if (!$rules_path) {
-    echo "FAIL: phpguard.rules_file not set\n";
+    echo "FAIL: guard.rules_file not set\n";
     exit(1);
 }
 
 // Phase 1: no rules → exec() should run
 file_put_contents($rules_path, "");
-phpguard_reload();
+guard_reload();
 
 $thrown = false;
 try { exec("anything"); }
@@ -26,7 +26,7 @@ check("After reload with empty rules, exec() is allowed", !$thrown);
 
 // Phase 2: install ".*" rule, reload → exec() should be blocked
 file_put_contents($rules_path, "exec .*\n");
-phpguard_reload();
+guard_reload();
 
 $thrown = false;
 try { exec("anything"); }
