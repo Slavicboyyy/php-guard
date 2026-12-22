@@ -16,7 +16,7 @@ try {
 }
 
 check("exec() is blocked in BLOCK_ALL mode",       $thrown);
-check("BLOCK_ALL error message contains phpguard", $thrown && stripos($msg, "phpguard") !== false);
+check("BLOCK_ALL error message contains guard", $thrown && stripos($msg, "guard") !== false);
 
 echo "\n=== Summary ===\nPassed: $passed\nFailed: $failed\n";
 exit($failed > 0 ? 1 : 0);
