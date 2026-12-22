@@ -381,104 +381,95 @@ static void ensure_server_loaded(void)
 }
 
 static void phpguard_write_log(
+    const char *path,
     const char *action,
     const char *rule,
     const char *func_name,
-    const char *file,
-    uint32_t line
+    const char *args_str,
+    zend_execute_data *execute_data,
+    const char *alt_file,
+    uint32_t alt_line
 )
 {
-    /* Bail out early if logging is not configured. */
-    if (!PHPGUARD_G(log_file) || !ZSTR_VAL(PHPGUARD_G(log_file))) {
+    if (!path || !*path) {
         return;
     }
 
-    FILE *fp = fopen(ZSTR_VAL(PHPGUARD_G(log_file)), "a");
-    if (!fp) {
-        return;
+    ensure_server_loaded();
+
+    zend_string *ip   = get_server_var("REMOTE_ADDR");
+    zend_string *host = get_server_var("HTTP_HOST");
+    zend_string *uri  = get_server_var("REQUEST_URI");
+    zend_string *meth = get_server_var("REQUEST_METHOD");
+    zend_string *ua   = get_server_var("HTTP_USER_AGENT");
+
+    const char *file = alt_file ? alt_file : "(unknown)";
+    uint32_t line = alt_line;
+
+    if (execute_data && execute_data->func &&
+        execute_data->func->op_array.filename) {
+        file = ZSTR_VAL(execute_data->func->op_array.filename);
+    }
+    if (execute_data && execute_data->opline) {
+        line = execute_data->opline->lineno;
     }
 
-    /* ---- timestamp ---- */
-    time_t    now = time(NULL);
-    struct tm tm_now;
-    char      tb[64];
+    zend_string *esc = phpguard_escape(args_str, strlen(args_str));
+    zend_string *rule_esc = phpguard_escape(rule ? rule : "",
+                                            rule ? strlen(rule) : 0);
 
-    localtime_r(&now, &tm_now);
-    strftime(tb, sizeof(tb), "%Y-%m-%d %H:%M:%S", &tm_now);
-
-    /* ---- request id ----
-     * Take a local reference so the string cannot disappear while we
-     * build the log line, even if another path (reload, RSHUTDOWN,
-     * error handler) releases the global concurrently.
-     */
-    zend_string *reqid_z = PHPGUARD_G(request_id);
-    if (reqid_z) {
-        zend_string_addref(reqid_z);
-    }
-    const char *reqid_s = (reqid_z && ZSTR_VAL(reqid_z)) ? ZSTR_VAL(reqid_z) : "-";
-
-    /* ---- escape rule and args ----
-     * phpguard_escape() always returns a non-NULL zend_string, but we
-     * defensively check anyway so we never pass NULL to %s.
-     */
-    zend_string *esc      = phpguard_escape(PHPGUARD_G(cur_args));
-    zend_string *rule_esc = phpguard_escape(rule);
-
-    const char *esc_s      = (esc      && ZSTR_VAL(esc))      ? ZSTR_VAL(esc)      : "";
-    const char *rule_esc_s = (rule_esc && ZSTR_VAL(rule_esc)) ? ZSTR_VAL(rule_esc) : "";
-
-    /* ---- backtrace string ---- */
-    const char *bt_s = "-";
-    if (PHPGUARD_G(backtrace)) {
-        /* PHPGUARD_G(backtrace) is a zend_string*; guard against NULL. */
-        if (ZSTR_VAL(PHPGUARD_G(backtrace))) {
-            bt_s = ZSTR_VAL(PHPGUARD_G(backtrace));
-        }
+    smart_str bt = {0};
+    if (PHPGUARD_G(backtrace) && strcmp(action, "BLOCK") == 0) {
+        phpguard_format_backtrace(&bt);
+        smart_str_0(&bt);
     }
 
-    /* ---- safe extraction for the remaining %s arguments ---- */
-    #define SAFE_ZS(zs) (((zs) && ZSTR_VAL(zs)) ? ZSTR_VAL(zs) : "-")
+    time_t now = time(NULL);
+    struct tm tm_buf;
+    localtime_r(&now, &tm_buf);
+    char tb[64];
+    strftime(tb, sizeof(tb), "%Y-%m-%d %H:%M:%S", &tm_buf);
 
-    const char *ip_s   = SAFE_ZS(PHPGUARD_G(remote_addr));
-    const char *host_s = SAFE_ZS(PHPGUARD_G(host));
-    const char *uri_s  = SAFE_ZS(PHPGUARD_G(uri));
-    const char *meth_s = SAFE_ZS(PHPGUARD_G(meth));
-    const char *ua_s   = SAFE_ZS(PHPGUARD_G(user_agent));
+    const char *reqid = PHPGUARD_G(request_id)
+        ? ZSTR_VAL(PHPGUARD_G(request_id))
+        : "-";
 
-    /* ---- emit the line ---- */
-    fprintf(fp,
-        "[%s] | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s:%u | %s\t%s\t%s\n",
-        tb,
-        (int)getpid(),
-        reqid_s,
-        ip_s,
-        host_s,
-        uri_s,
-        meth_s,
-        ua_s,
-        (func_name && func_name[0]) ? func_name : "-",
-        esc_s,
-        (file && file[0]) ? file : "-",
-        line,
-        (action && action[0]) ? action : "-",
-        rule_esc_s,
-        bt_s
-    );
+    pid_t pid = getpid();
+    FILE *fp = fopen(path, "a");
+    if (fp) {
+        PHPGUARD_LOG_LOCK();
+        flock(fileno(fp), LOCK_EX);
 
-    fflush(fp);
-    fclose(fp);
+        fprintf(fp,
+            "[%s] | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s:%u | %s\t%s\t%s\n",
+            tb,
+            (int)pid,
+            reqid,
+            ip   ? ZSTR_VAL(ip)   : "-",
+            host ? ZSTR_VAL(host) : "-",
+            uri  ? ZSTR_VAL(uri)  : "-",
+            meth ? ZSTR_VAL(meth) : "-",
+            ua   ? ZSTR_VAL(ua)   : "-",
+            func_name,
+            ZSTR_VAL(esc),
+            file,
+            line,
+            action,
+            ZSTR_VAL(rule_esc),
+            bt.s ? ZSTR_VAL(bt.s) : ""
+        );
 
-    #undef SAFE_ZS
-
-    /* ---- release our temporary references ---- */
-    if (esc) {
-        zend_string_release(esc);
+        flock(fileno(fp), LOCK_UN);
+        PHPGUARD_LOG_UNLOCK();
+        fclose(fp);
     }
-    if (rule_esc) {
-        zend_string_release(rule_esc);
-    }
-    if (reqid_z) {
-        zend_string_release(reqid_z);
+
+    /* esc and rule_esc must be released AFTER fprintf — they own the
+     * buffers used by fprintf. */
+    zend_string_release(esc);
+    zend_string_release(rule_esc);
+    if (bt.s) {
+        zend_string_release(bt.s);
     }
 }
 
@@ -786,53 +777,10 @@ PHP_RINIT_FUNCTION(phpguard)
 
 PHP_RSHUTDOWN_FUNCTION(phpguard)
 {
-    /* Release the request-scoped strings.  Each release is followed by
-     * NULL-ing the pointer so that any late caller (for example a
-     * destructor that fires after this hook) sees NULL instead of a
-     * dangling pointer.  Together with the addref in phpguard_write_log,
-     * this makes request_id safe even in edge-case shutdown ordering.
-     */
-
     if (PHPGUARD_G(request_id)) {
         zend_string_release(PHPGUARD_G(request_id));
         PHPGUARD_G(request_id) = NULL;
     }
-
-    if (PHPGUARD_G(remote_addr)) {
-        zend_string_release(PHPGUARD_G(remote_addr));
-        PHPGUARD_G(remote_addr) = NULL;
-    }
-
-    if (PHPGUARD_G(host)) {
-        zend_string_release(PHPGUARD_G(host));
-        PHPGUARD_G(host) = NULL;
-    }
-
-    if (PHPGUARD_G(uri)) {
-        zend_string_release(PHPGUARD_G(uri));
-        PHPGUARD_G(uri) = NULL;
-    }
-
-    if (PHPGUARD_G(meth)) {
-        zend_string_release(PHPGUARD_G(meth));
-        PHPGUARD_G(meth) = NULL;
-    }
-
-    if (PHPGUARD_G(user_agent)) {
-        zend_string_release(PHPGUARD_G(user_agent));
-        PHPGUARD_G(user_agent) = NULL;
-    }
-
-    if (PHPGUARD_G(cur_args)) {
-        zend_string_release(PHPGUARD_G(cur_args));
-        PHPGUARD_G(cur_args) = NULL;
-    }
-
-    if (PHPGUARD_G(backtrace)) {
-        zend_string_release(PHPGUARD_G(backtrace));
-        PHPGUARD_G(backtrace) = NULL;
-    }
-
     return SUCCESS;
 }
 
