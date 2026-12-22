@@ -26,6 +26,7 @@
 #define PHPGUARD_MODE_LOG           0
 #define PHPGUARD_MODE_BLOCK_ALL     1
 #define PHPGUARD_MODE_BLOCK_PATTERN 2
+#define PHPGUARD_MODE_NONE          3   /* extension effectively disabled */
 
 #ifdef ZTS
 # if PHP_VERSION_ID < 80000
@@ -285,6 +286,10 @@ static int phpguard_check_block(const char *func_name, const char *args_str,
 {
     if (matched_rule) *matched_rule = "";
     zend_long mode = PHPGUARD_G(mode);
+
+    /* none / disabled — completely skip all checking and logging decisions */
+    if (mode == PHPGUARD_MODE_NONE) return 0;
+
     if (mode == PHPGUARD_MODE_LOG) return 0;
     if (mode == PHPGUARD_MODE_BLOCK_ALL) {
         if (matched_rule) *matched_rule = "(block_all)";
@@ -420,6 +425,7 @@ static void phpguard_write_log(const char *path, const char *action,
 
     FILE *fp = fopen(path, "a");
     if (fp) {
+        PHPGUARD_LOG_LOCK();
         flock(fileno(fp), LOCK_EX);
         fprintf(fp,
             "[%s] | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s:%u | %s\t%s\t%s\n",
@@ -436,6 +442,7 @@ static void phpguard_write_log(const char *path, const char *action,
             ZSTR_VAL(rule_esc),
             bt.s ? ZSTR_VAL(bt.s) : "");
         flock(fileno(fp), LOCK_UN);
+        PHPGUARD_LOG_UNLOCK();
         fclose(fp);
     }
 
@@ -447,6 +454,7 @@ static void phpguard_write_log(const char *path, const char *action,
 
 static const char *phpguard_action_for(int block)
 {
+    if (PHPGUARD_G(mode) == PHPGUARD_MODE_NONE) return "NONE";
     if (block) return "BLOCK";
     if (PHPGUARD_G(mode) == PHPGUARD_MODE_LOG) return "LOG";
     return "ALLOW";
@@ -460,6 +468,12 @@ static void phpguard_hook_generic(INTERNAL_FUNCTION_PARAMETERS,
                                   const char *func_name,
                                   zif_handler orig_handler)
 {
+    /* Fast path: if mode is none/disabled, do nothing and call original */
+    if (PHPGUARD_G(mode) == PHPGUARD_MODE_NONE) {
+        if (orig_handler) orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        return;
+    }
+
     smart_str args = {0};
     uint32_t argc = ZEND_NUM_ARGS();
 
@@ -523,6 +537,10 @@ DEFINE_HOOK(assert,      9)
 #if PHP_VERSION_ID < 80000
 static zend_op_array *phpguard_compile_string(zval *source_string, char *filename)
 {
+    if (PHPGUARD_G(mode) == PHPGUARD_MODE_NONE) {
+        return orig_compile_string(source_string, filename);
+    }
+
     zend_string *str = zval_get_string(source_string);
     const char  *src = str ? ZSTR_VAL(str) : "";
     const char  *fname = filename ? filename : "(eval)";
@@ -552,6 +570,10 @@ static zend_op_array *phpguard_compile_string(zval *source_string, char *filenam
 static zend_op_array *phpguard_compile_string(zend_string *source_string,
                                                const char *filename)
 {
+    if (PHPGUARD_G(mode) == PHPGUARD_MODE_NONE) {
+        return orig_compile_string(source_string, filename);
+    }
+
     const char *src   = ZSTR_VAL(source_string);
     const char *fname = filename ? filename : "(eval)";
 
@@ -580,6 +602,10 @@ static zend_op_array *phpguard_compile_string(zend_string *source_string,
                                                const char *filename,
                                                zend_compile_position position)
 {
+    if (PHPGUARD_G(mode) == PHPGUARD_MODE_NONE) {
+        return orig_compile_string(source_string, filename, position);
+    }
+
     const char *src   = ZSTR_VAL(source_string);
     const char *fname = filename ? filename : "(eval)";
 
@@ -622,20 +648,15 @@ static const zend_function_entry phpguard_functions[] = {
 
 static PHP_INI_MH(OnUpdateMode)
 {
-    if (!new_value) {
-        return FAILURE;
-    }
-
-    const char *val = ZSTR_VAL(new_value);
-
-    if (strcmp(val, "log") == 0) {
-        PHPGUARD_G(mode) = PHPGUARD_MODE_LOG;
-    } else if (strcmp(val, "block_all") == 0) {
-        PHPGUARD_G(mode) = PHPGUARD_MODE_BLOCK_ALL;
-    } else if (strcmp(val, "block_pattern") == 0) {
-        PHPGUARD_G(mode) = PHPGUARD_MODE_BLOCK_PATTERN;
-    } else {
-        return FAILURE;   /* reject unknown modes */
+    PHPGUARD_G(mode) = PHPGUARD_MODE_NONE;
+    if (new_value) {
+        const char *v = ZSTR_VAL(new_value);
+        if (strcasecmp(v, "block_all") == 0)
+            PHPGUARD_G(mode) = PHPGUARD_MODE_BLOCK_ALL;
+        else if (strcasecmp(v, "block_pattern") == 0)
+            PHPGUARD_G(mode) = PHPGUARD_MODE_BLOCK_PATTERN;
+        else if (strcasecmp(v, "log") == 0)
+            PHPGUARD_G(mode) = PHPGUARD_MODE_LOG;
     }
 
     return SUCCESS;

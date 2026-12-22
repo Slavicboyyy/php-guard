@@ -40,17 +40,14 @@ jobs:
           # Verify the .so was produced
           test -f modules/phpguard.so
 
-      - name: Smoke test (with gdb backtrace on crash)
+      - name: Prepare gdb (debug) environment
         run: |
-          set +e
-          
-          echo "=== Checking gdb availability ==="
-          if ! command -v gdb >/dev/null 2>&1; then
-            echo "gdb not found, installing..."
-            sudo apt-get install -y -qq gdb
-          fi
+          sudo apt-get install -y gdb
+
           gdb --version | head -n 1
-          
+
+          set +e
+
           # Runs "$@" normally; on non-zero exit, re-runs under gdb and prints bt full.
           run_with_gdb() {
             local label="$1"; shift
@@ -59,33 +56,48 @@ jobs:
             local code=${PIPESTATUS[0]}
             echo "--- exit code: $code ---"
             echo "::endgroup::"
-          
+
             if [ "$code" -ne 0 ]; then
-              echo "::group::gdb backtrace: $label (exit=$code)"
-              USE_ZEND_ALLOC=0 ZEND_DONT_UNLOAD_MODULES=1 \
-                gdb --batch \
-                  -ex "set pagination off" \
-                  -ex "set print frame-arguments all" \
-                  -ex "run" \
-                  -ex "bt full" \
-                  -ex "info registers" \
-                  -ex "x/16i \$pc" \
-                  -ex "quit" \
-                  --args "$@" 2>&1 || true
-              echo "::endgroup::"
+            echo "::group::gdb backtrace: $label (exit=$code)"
+            USE_ZEND_ALLOC=0 ZEND_DONT_UNLOAD_MODULES=1 \
+            gdb --batch \
+            -ex "set pagination off" \
+            -ex "set print frame-arguments all" \
+            -ex "run" \
+            -ex "bt full" \
+            -ex "info registers" \
+            -ex "x/16i \$pc" \
+            -ex "quit" \
+            --args "$@" 2>&1 || true
+            echo "::endgroup::"
             fi
             return "$code"
           }
-          
+
+      - name: Smoke test (with gdb backtrace on crash)
+        run: |
           run_with_gdb "php -m" \
             php -d extension=./modules/phpguard.so -m
           RC_M=$?
-          
+
           run_with_gdb "php -r var_dump(function_exists)" \
             php -d extension=./modules/phpguard.so \
             -r 'var_dump(function_exists("phpguard_reload"));'
           RC_R=$?
-          
+
+          echo "=== Result: php -m exit=$RC_M, php -r exit=$RC_R ==="
+          # Fail the job if either test failed.
+          [ "$RC_M" -eq 0 ] && [ "$RC_R" -eq 0 ]
+
+      - name: Functional tests (with gdb backtrace on crash)
+        run: |
+          run_with_gdb "php -m" \
+          php -d extension=./modules/phpguard.so -m \
+              -d phpguard.mode=log \
+              -d phpguard.log_file=/tmp/phpguard-test.log \
+              tests/functional.php
+          RC_M=$?
+
           echo "=== Result: php -m exit=$RC_M, php -r exit=$RC_R ==="
           # Fail the job if either test failed.
           [ "$RC_M" -eq 0 ] && [ "$RC_R" -eq 0 ]
