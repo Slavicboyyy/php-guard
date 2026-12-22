@@ -35,7 +35,7 @@ build-%:
 	@mkdir -p build/php$*
 	@cp phpguard.c config.m4 build/php$*/
 	cd build/php$* && phpize$* && \
-	./configure --with-php-config=php-config$* --enable-php-guard && \
+	./configure --with-php-config=php-config$* --enable-guard && \
 	$(MAKE) -j$$(nproc)
 
 clean:
