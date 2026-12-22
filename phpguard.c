@@ -23,10 +23,10 @@
 
 #define PHPGUARD_VERSION "1.1.2"
 
-#define PHPGUARD_MODE_LOG           0
-#define PHPGUARD_MODE_BLOCK_ALL     1
-#define PHPGUARD_MODE_BLOCK_PATTERN 2
-#define PHPGUARD_MODE_NONE          3   /* extension effectively disabled */
+#define PHPGUARD_MODE_NONE          0   /* extension effectively disabled */
+#define PHPGUARD_MODE_LOG           1
+#define PHPGUARD_MODE_BLOCK_ALL     2
+#define PHPGUARD_MODE_BLOCK_PATTERN 3
 
 #ifdef ZTS
 # if PHP_VERSION_ID < 80000
@@ -120,7 +120,7 @@ PHP_GINIT_FUNCTION(phpguard)
     phpguard_globals->allow_log_file = "";
     phpguard_globals->rules_file     = "/etc/phpguard/rules.conf";
     phpguard_globals->whitelist_file = "";
-    phpguard_globals->mode           = PHPGUARD_MODE_LOG;
+    phpguard_globals->mode           = PHPGUARD_MODE_NONE;
     phpguard_globals->backtrace      = 0;
     phpguard_globals->request_id     = NULL;
 }

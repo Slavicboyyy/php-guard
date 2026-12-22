@@ -88,47 +88,87 @@ jobs:
           # Fail the job if either test failed.
           [ "$RC_M" -eq 0 ] && [ "$RC_R" -eq 0 ]
 
-      - name: Functional tests (with gdb backtrace on crash)
+      - name: Functional tests (split per mode, gdb on crash)
         run: |
           set +e
           
           run_with_gdb() {
             local label="$1"; shift
-            echo "::group::Functional test: $label"
-            "$@" 2>&1 | tee /tmp/functional.log
+            echo "::group::$label"
+            "$@" 2>&1 | tee /tmp/smoke.log
             local code=${PIPESTATUS[0]}
             echo "--- exit code: $code ---"
             echo "::endgroup::"
-          
-            if [ "$code" -ne 0 ]; then
+            if [ "$code" -ne 0 ] && [ "$code" -ge 128 ]; then
               echo "::group::gdb backtrace: $label (exit=$code)"
               USE_ZEND_ALLOC=0 ZEND_DONT_UNLOAD_MODULES=1 \
                 gdb --batch \
                   -ex "set pagination off" \
                   -ex "set print frame-arguments all" \
-                  -ex "run" \
-                  -ex "bt full" \
-                  -ex "info registers" \
-                  -ex "x/16i \$pc" \
-                  -ex "quit" \
+                  -ex "run" -ex "bt full" -ex "info registers" \
+                  -ex "x/16i \$pc" -ex "quit" \
                   --args "$@" 2>&1 || true
               echo "::endgroup::"
             fi
             return "$code"
           }
           
-          # 1) Module loads cleanly
-          run_with_gdb "php -m" \
-            php -d extension=./modules/phpguard.so -m
-          RC_M=$?
+          EXT="-d extension=./modules/phpguard.so"
           
-          # 2) Functional tests actually run (NO -m here!)
-          run_with_gdb "functional tests" \
-            php -d extension=./modules/phpguard.so \
-                -d phpguard.mode=log \
-                -d phpguard.log_file=/tmp/phpguard-test.log \
-                tests/functional.php
-          RC_F=$?
+          # ---- LOG mode ----
+          run_with_gdb "LOG mode" \
+            php $EXT -d phpguard.mode=log \
+                -d phpguard.log_file=/tmp/phpguard-log.log \
+                tests/test_log_mode.php
+          RC_LOG=$?
           
-          echo "=== Result: php -m exit=$RC_M, functional tests exit=$RC_F ==="
-          [ "$RC_M" -eq 0 ] && [ "$RC_F" -eq 0 ]
+          # ---- BLOCK_ALL ----
+          run_with_gdb "BLOCK_ALL mode" \
+            php $EXT -d phpguard.mode=block_all \
+                -d phpguard.log_file=/tmp/phpguard-block-all.log \
+                tests/test_block_all.php
+          RC_BA=$?
+          
+          # ---- BLOCK_PATTERN ----
+          cat > /tmp/phpguard-rules-pattern.txt <<'RULES'
+          exec ^echo-blocked$
+          system .*
+          RULES
+          cat > /tmp/phpguard-whitelist-pattern.txt <<'WL'
+          exec ^echo-allowed$
+          WL
+          
+          run_with_gdb "BLOCK_PATTERN mode" \
+            php $EXT -d phpguard.mode=block_pattern \
+                -d phpguard.rules_file=/tmp/phpguard-rules-pattern.txt \
+                -d phpguard.whitelist_file=/tmp/phpguard-whitelist-pattern.txt \
+                -d phpguard.log_file=/tmp/phpguard-block-pattern.log \
+                tests/test_block_pattern.php
+          RC_BP=$?
+          
+          # ---- Reload behaviour ----
+          : > /tmp/phpguard-rules-reload.txt
+          run_with_gdb "Reload behaviour" \
+            php $EXT -d phpguard.mode=block_pattern \
+                -d phpguard.rules_file=/tmp/phpguard-rules-reload.txt \
+                -d phpguard.log_file=/tmp/phpguard-reload.log \
+                tests/test_reload.php
+          RC_RL=$?
+          
+          # ---- NONE mode ----
+          run_with_gdb "NONE mode" \
+            php $EXT -d phpguard.mode=none \
+                -d phpguard.log_file=/tmp/phpguard-none.log \
+                tests/test_none_mode.php
+          RC_NONE=$?
+          
+          # ---- DISABLED mode ----
+          run_with_gdb "DISABLED mode" \
+            php $EXT -d phpguard.mode=disabled \
+                -d phpguard.log_file=/tmp/phpguard-disabled.log \
+                tests/test_disabled_mode.php
+          RC_DIS=$?
+          
+          echo "=== Result: LOG=$RC_LOG BA=$RC_BA BP=$RC_BP RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS ==="
+          [ $RC_LOG -eq 0 ] && [ $RC_BA -eq 0 ] && [ $RC_BP -eq 0 ] && \
+            [ $RC_RL -eq 0 ] && [ $RC_NONE -eq 0 ] && [ $RC_DIS -eq 0 ]
