@@ -1,4 +1,4 @@
-name: Build phpguard on multiple PHP versions
+name: Build php-guard on multiple PHP versions
 
 on:
   push:
@@ -35,10 +35,10 @@ jobs:
       - name: Build extension
         run: |
           phpize
-          ./configure --enable-phpguard
+          ./configure --enable-php-guard
           make -j$(nproc)
           # Verify the .so was produced
-          test -f modules/phpguard.so
+          test -f modules/guard.so
 
       - name: Prepare gdb (debug) environment
         run: |
@@ -76,12 +76,12 @@ jobs:
           }
 
           run_with_gdb "php -m" \
-            php -d extension=./modules/phpguard.so -m
+            php -d extension=./modules/guard.so -m
           RC_M=$?
 
           run_with_gdb "php -r var_dump(function_exists)" \
-            php -d extension=./modules/phpguard.so \
-            -r 'var_dump(function_exists("phpguard_reload"));'
+            php -d extension=./modules/guard.so \
+            -r 'var_dump(function_exists("guard_reload"));'
           RC_R=$?
 
           echo "=== Result: php -m exit=$RC_M, php -r exit=$RC_R ==="
@@ -118,19 +118,19 @@ jobs:
           # ---- LOG mode ----
           run_with_gdb "LOG mode" \
             php $EXT -d phpguard.mode=log \
-                -d phpguard.log_file=/tmp/phpguard-log.log \
+                -d phpguard.log_file=/tmp/php-guard-log.log \
                 tests/test_log_mode.php
           RC_LOG=$?
           
           # ---- BLOCK_ALL ----
           run_with_gdb "BLOCK_ALL mode" \
             php $EXT -d phpguard.mode=block_all \
-                -d phpguard.log_file=/tmp/phpguard-block-all.log \
+                -d phpguard.log_file=/tmp/php-guard-block-all.log \
                 tests/test_block_all.php
           RC_BA=$?
           
           # ---- BLOCK_PATTERN ----
-          cat > /tmp/phpguard-rules-pattern.txt <<'RULES'
+          cat > /tmp/php-guard-rules-pattern.txt <<'RULES'
           exec ^echo-blocked$
           system .*
           RULES
@@ -140,9 +140,9 @@ jobs:
           
           run_with_gdb "BLOCK_PATTERN mode" \
             php $EXT -d phpguard.mode=block_pattern \
-                -d phpguard.rules_file=/tmp/phpguard-rules-pattern.txt \
-                -d phpguard.whitelist_file=/tmp/phpguard-whitelist-pattern.txt \
-                -d phpguard.log_file=/tmp/phpguard-block-pattern.log \
+                -d phpguard.rules_file=/tmp/php-guard-rules-pattern.txt \
+                -d phpguard.whitelist_file=/tmp/php-guard-whitelist-pattern.txt \
+                -d phpguard.log_file=/tmp/php-guard-block-pattern.log \
                 tests/test_block_pattern.php
           RC_BP=$?
           
@@ -150,22 +150,22 @@ jobs:
           : > /tmp/phpguard-rules-reload.txt
           run_with_gdb "Reload behaviour" \
             php $EXT -d phpguard.mode=block_pattern \
-                -d phpguard.rules_file=/tmp/phpguard-rules-reload.txt \
-                -d phpguard.log_file=/tmp/phpguard-reload.log \
+                -d phpguard.rules_file=/tmp/php-guard-rules-reload.txt \
+                -d phpguard.log_file=/tmp/php-guard-reload.log \
                 tests/test_reload.php
           RC_RL=$?
           
           # ---- NONE mode ----
           run_with_gdb "NONE mode" \
             php $EXT -d phpguard.mode=none \
-                -d phpguard.log_file=/tmp/phpguard-none.log \
+                -d phpguard.log_file=/tmp/php-guard-none.log \
                 tests/test_none_mode.php
           RC_NONE=$?
           
           # ---- DISABLED mode ----
           run_with_gdb "DISABLED mode" \
             php $EXT -d phpguard.mode=disabled \
-                -d phpguard.log_file=/tmp/phpguard-disabled.log \
+                -d phpguard.log_file=/tmp/php-guard-disabled.log \
                 tests/test_disabled_mode.php
           RC_DIS=$?
           
