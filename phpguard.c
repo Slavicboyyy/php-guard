@@ -24,6 +24,7 @@
 #define PHPGUARD_VERSION "1.1.2"
 
 #define PHPGUARD_MODE_NONE          0   /* extension effectively disabled */
+#define PHPGUARD_MODE_DISABLED      PHPGUARD_MODE_NONE
 #define PHPGUARD_MODE_LOG           1
 #define PHPGUARD_MODE_BLOCK_ALL     2
 #define PHPGUARD_MODE_BLOCK_PATTERN 3

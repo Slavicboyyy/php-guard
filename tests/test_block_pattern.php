@@ -16,17 +16,18 @@ try { exec("echo-blocked"); }
 catch (Throwable $e) { $thrown = true; }
 check('exec("echo-blocked") is blocked by pattern rule', $thrown);
 
-// 2) allowed by whitelist
-$thrown = false; $out = []; $rc = -1;
-try { exec("echo-allowed", $out, $rc); }
+// 2) allowed by whitelist — the shell command itself may fail (127),
+//    but phpguard must NOT throw.
+$thrown = false;
+try { exec("echo-allowed"); }
 catch (Throwable $e) { $thrown = true; }
-check('exec("echo-allowed") is allowed by whitelist', !$thrown && $rc === 0);
+check('exec("echo-allowed") is allowed by whitelist', !$thrown);
 
-// 3) allowed — no matching rule
-$thrown = false; $out = []; $rc = -1;
-try { exec("echo-other", $out, $rc); }
+// 3) allowed — no matching rule, phpguard must NOT throw
+$thrown = false;
+try { exec("echo-other"); }
 catch (Throwable $e) { $thrown = true; }
-check('exec("echo-other") is allowed (no matching rule)', !$thrown && $rc === 0);
+check('exec("echo-other") is allowed (no matching rule)', !$thrown);
 
 // 4) system() blocked by ".*" rule
 $thrown = false;
