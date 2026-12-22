@@ -21,13 +21,13 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
-#define PHPGUARD_VERSION "1.1.2"
+#define GUARD_VERSION "1.1.2"
 
-#define PHPGUARD_MODE_NONE          0   /* extension effectively disabled */
-#define PHPGUARD_MODE_DISABLED      PHPGUARD_MODE_NONE
-#define PHPGUARD_MODE_LOG           1
-#define PHPGUARD_MODE_BLOCK_ALL     2
-#define PHPGUARD_MODE_BLOCK_PATTERN 3
+#define GUARD_MODE_NONE          0   /* extension effectively disabled */
+#define GUARD_MODE_DISABLED      GUARD_MODE_NONE
+#define GUARD_MODE_LOG           1
+#define GUARD_MODE_BLOCK_ALL     2
+#define GUARD_MODE_BLOCK_PATTERN 3
 
 #ifdef ZTS
 # if PHP_VERSION_ID < 80000
@@ -37,18 +37,18 @@ ZEND_TSRMLS_CACHE_DEFINE()
 
 /* Mutex for protecting shared rule data in ZTS builds */
 #ifdef ZTS
-static pthread_mutex_t phpguard_mutex = PTHREAD_MUTEX_INITIALIZER;
-#define PHPGUARD_LOCK()   pthread_mutex_lock(&phpguard_mutex)
-#define PHPGUARD_UNLOCK() pthread_mutex_unlock(&phpguard_mutex)
+static pthread_mutex_t guard_mutex = PTHREAD_MUTEX_INITIALIZER;
+#define GUARD_LOCK()   pthread_mutex_lock(&guard_mutex)
+#define GUARD_UNLOCK() pthread_mutex_unlock(&guard_mutex)
 #else
-#define PHPGUARD_LOCK()
-#define PHPGUARD_UNLOCK()
+#define GUARD_LOCK()
+#define GUARD_UNLOCK()
 #endif
 
 /* Always-available mutex for serializing log writes within a process (safe on all PHP 7.0–8.7 builds) */
-static pthread_mutex_t phpguard_log_mutex = PTHREAD_MUTEX_INITIALIZER;
-#define PHPGUARD_LOG_LOCK()   pthread_mutex_lock(&phpguard_log_mutex)
-#define PHPGUARD_LOG_UNLOCK() pthread_mutex_unlock(&phpguard_log_mutex)
+static pthread_mutex_t guard_log_mutex = PTHREAD_MUTEX_INITIALIZER;
+#define GUARD_LOG_LOCK()   pthread_mutex_lock(&guard_log_mutex)
+#define GUARD_LOG_UNLOCK() pthread_mutex_unlock(&guard_log_mutex)
 
 #if PHP_VERSION_ID < 80000
 #ifndef RETURN_THROWS
@@ -62,16 +62,16 @@ static pthread_mutex_t phpguard_log_mutex = PTHREAD_MUTEX_INITIALIZER;
         } \
     } while (0)
 #endif
-typedef zend_op_array *(*phpguard_compile_string_t)(zval *, char *);
+typedef zend_op_array *(*guard_compile_string_t)(zval *, char *);
 #elif PHP_VERSION_ID < 80200
-typedef zend_op_array *(*phpguard_compile_string_t)(zend_string *, const char *);
+typedef zend_op_array *(*guard_compile_string_t)(zend_string *, const char *);
 #else
-typedef zend_op_array *(*phpguard_compile_string_t)(zend_string *, const char *,
+typedef zend_op_array *(*guard_compile_string_t)(zend_string *, const char *,
                                                      zend_compile_position);
 #endif
 
 #if PHP_VERSION_ID < 80100
-static void phpguard_append_double(
+static void guard_append_double(
     smart_str *str,
     double num,
     int precision,
@@ -92,14 +92,14 @@ static void phpguard_append_double(
     smart_str_appendl(str, buf, strlen(buf));
 }
 #else
-#define phpguard_append_double(str, num, precision, zero_fraction) \
+#define guard_append_double(str, num, precision, zero_fraction) \
     smart_str_append_double((str), (num), (precision), (zero_fraction))
 #endif
 
-static phpguard_compile_string_t orig_compile_string = NULL;
+static guard_compile_string_t orig_compile_string = NULL;
 
 /* Per-process request counter for unique request_id (safe under ZTS via atomic) */
-static atomic_ullong phpguard_request_counter = 0;
+static atomic_ullong guard_request_counter = 0;
 
 typedef struct {
     char *function_name;
@@ -107,13 +107,13 @@ typedef struct {
     regex_t regex;
     int    regex_ok;
     int    is_wildcard;
-} phpguard_rule;
+} guard_rule;
 
-static phpguard_rule *rules       = NULL;
+static guard_rule *rules       = NULL;
 static int            rules_count = 0;
 static int            rules_cap   = 0;
 
-static phpguard_rule *whitelist       = NULL;
+static guard_rule *whitelist       = NULL;
 static int            whitelist_count = 0;
 static int            whitelist_cap   = 0;
 
@@ -126,9 +126,9 @@ typedef struct {
 static HashTable by_func_hash;
 static zend_bool by_func_hash_valid = 0;
 
-#define PHPGUARD_HASH_THRESHOLD 200
+#define GUARD_HASH_THRESHOLD 200
 
-ZEND_BEGIN_MODULE_GLOBALS(phpguard)
+ZEND_BEGIN_MODULE_GLOBALS(guard)
     char        *log_file;
     char        *allow_log_file;
     char        *rules_file;
@@ -136,45 +136,45 @@ ZEND_BEGIN_MODULE_GLOBALS(phpguard)
     zend_long    mode;
     zend_bool    backtrace;
     zend_string *request_id;
-ZEND_END_MODULE_GLOBALS(phpguard)
+ZEND_END_MODULE_GLOBALS(guard)
 
-ZEND_DECLARE_MODULE_GLOBALS(phpguard)
-#define PHPGUARD_G(v) ZEND_MODULE_GLOBALS_ACCESSOR(phpguard, v)
+ZEND_DECLARE_MODULE_GLOBALS(guard)
+#define GUARD_G(v) ZEND_MODULE_GLOBALS_ACCESSOR(guard, v)
 
-PHP_GINIT_FUNCTION(phpguard)
+PHP_GINIT_FUNCTION(guard)
 {
-    phpguard_globals->log_file       = "/var/log/php-guard.log";
-    phpguard_globals->allow_log_file = "";
-    phpguard_globals->rules_file     = "/etc/php-guard/rules.conf";
-    phpguard_globals->whitelist_file = "";
-    phpguard_globals->mode           = PHPGUARD_MODE_NONE;
-    phpguard_globals->backtrace      = 0;
-    phpguard_globals->request_id     = NULL;
+    guard_globals->log_file       = "/var/log/guard.log";
+    guard_globals->allow_log_file = "";
+    guard_globals->rules_file     = "/etc/guard/rules.conf";
+    guard_globals->whitelist_file = "";
+    guard_globals->mode           = GUARD_MODE_NONE;
+    guard_globals->backtrace      = 0;
+    guard_globals->request_id     = NULL;
 }
 
 /* Forward declaration required because the function is used in PHP_INI_BEGIN below */
 static PHP_INI_MH(OnUpdateMode);
 
 PHP_INI_BEGIN()
-    STD_PHP_INI_ENTRY("phpguard.log_file", "/var/log/php-guard.log",
+    STD_PHP_INI_ENTRY("guard.log_file", "/var/log/guard.log",
                       PHP_INI_SYSTEM, OnUpdateString,
-                      log_file, zend_phpguard_globals, phpguard_globals)
-    STD_PHP_INI_ENTRY("phpguard.allow_log_file", "",
+                      log_file, zend_guard_globals, guard_globals)
+    STD_PHP_INI_ENTRY("guard.allow_log_file", "",
                       PHP_INI_PERDIR, OnUpdateString,
-                      allow_log_file, zend_phpguard_globals, phpguard_globals)
-    STD_PHP_INI_ENTRY("phpguard.rules_file", "/etc/php-guard/rules.conf",
+                      allow_log_file, zend_guard_globals, guard_globals)
+    STD_PHP_INI_ENTRY("guard.rules_file", "/etc/guard/rules.conf",
                       PHP_INI_SYSTEM, OnUpdateString,
-                      rules_file, zend_phpguard_globals, phpguard_globals)
-    STD_PHP_INI_ENTRY("phpguard.whitelist_file", "",
+                      rules_file, zend_guard_globals, guard_globals)
+    STD_PHP_INI_ENTRY("guard.whitelist_file", "",
                       PHP_INI_SYSTEM, OnUpdateString,
-                      whitelist_file, zend_phpguard_globals, phpguard_globals)
-    PHP_INI_ENTRY("phpguard.mode", "log", PHP_INI_PERDIR, OnUpdateMode)
-    STD_PHP_INI_ENTRY("phpguard.backtrace", "0",
+                      whitelist_file, zend_guard_globals, guard_globals)
+    PHP_INI_ENTRY("guard.mode", "log", PHP_INI_PERDIR, OnUpdateMode)
+    STD_PHP_INI_ENTRY("guard.backtrace", "0",
                       PHP_INI_SYSTEM, OnUpdateBool,
-                      backtrace, zend_phpguard_globals, phpguard_globals)
+                      backtrace, zend_guard_globals, guard_globals)
 PHP_INI_END()
 
-static zend_string *phpguard_escape(const char *s, size_t len)
+static zend_string *guard_escape(const char *s, size_t len)
 {
     smart_str out = {0};
     for (size_t i = 0; i < len; i++) {
@@ -192,7 +192,7 @@ static zend_string *phpguard_escape(const char *s, size_t len)
     return out.s ? out.s : ZSTR_EMPTY_ALLOC();
 }
 
-static void phpguard_free_rules(void)
+static void guard_free_rules(void)
 {
     for (int i = 0; i < rules_count; i++) {
         if (rules[i].regex_ok && !rules[i].is_wildcard)
@@ -218,8 +218,8 @@ static void phpguard_free_rules(void)
     }
 }
 
-static void phpguard_load_file(const char *path,
-                               phpguard_rule **arr, int *cnt, int *cap)
+static void guard_load_file(const char *path,
+                               guard_rule **arr, int *cnt, int *cap)
 {
     if (!path || !*path) return;
     FILE *fp = fopen(path, "r");
@@ -245,9 +245,9 @@ static void phpguard_load_file(const char *path,
 
         if (*cnt >= *cap) {
             *cap = *cap ? *cap * 2 : 64;
-            *arr = realloc(*arr, sizeof(phpguard_rule) * (*cap));
+            *arr = realloc(*arr, sizeof(guard_rule) * (*cap));
         }
-        phpguard_rule *r = &(*arr)[(*cnt)++];
+        guard_rule *r = &(*arr)[(*cnt)++];
         memset(r, 0, sizeof(*r));
         r->function_name = strdup(func);
         r->pattern       = strdup(pat);
@@ -258,16 +258,16 @@ static void phpguard_load_file(const char *path,
         } else {
             r->regex_ok = 0;
             php_error_docref(NULL, E_WARNING,
-                "phpguard: failed to compile regex on line %d of %s: function='%s' pattern='%s'",
+                "guard: failed to compile regex on line %d of %s: function='%s' pattern='%s'",
                 lineno, path, func, pat);
         }
     }
     fclose(fp);
 }
 
-static void phpguard_build_hash(void)
+static void guard_build_hash(void)
 {
-    if (rules_count < PHPGUARD_HASH_THRESHOLD) return;
+    if (rules_count < GUARD_HASH_THRESHOLD) return;
     zend_hash_init(&by_func_hash, rules_count * 2, NULL, NULL, 0);
     for (int i = 0; i < rules_count; i++) {
         const char *fn = rules[i].function_name;
@@ -286,17 +286,17 @@ static void phpguard_build_hash(void)
     by_func_hash_valid = 1;
 }
 
-static void phpguard_load_rules(void)
+static void guard_load_rules(void)
 {
-    PHPGUARD_LOCK();
-    phpguard_free_rules();
-    phpguard_load_file(PHPGUARD_G(rules_file),     &rules,     &rules_count,     &rules_cap);
-    phpguard_load_file(PHPGUARD_G(whitelist_file), &whitelist, &whitelist_count, &whitelist_cap);
-    phpguard_build_hash();
-    PHPGUARD_UNLOCK();
+    GUARD_LOCK();
+    guard_free_rules();
+    guard_load_file(GUARD_G(rules_file),     &rules,     &rules_count,     &rules_cap);
+    guard_load_file(GUARD_G(whitelist_file), &whitelist, &whitelist_count, &whitelist_cap);
+    guard_build_hash();
+    GUARD_UNLOCK();
 }
 
-static int phpguard_whitelist_allows(const char *func_name, const char *args_str)
+static int guard_whitelist_allows(const char *func_name, const char *args_str)
 {
     for (int i = 0; i < whitelist_count; i++) {
         if (strcmp(whitelist[i].function_name, func_name) != 0) continue;
@@ -308,25 +308,25 @@ static int phpguard_whitelist_allows(const char *func_name, const char *args_str
     return 0;
 }
 
-static int phpguard_check_block(const char *func_name, const char *args_str,
+static int guard_check_block(const char *func_name, const char *args_str,
                                 const char **matched_rule)
 {
     if (matched_rule) *matched_rule = "";
-    zend_long mode = PHPGUARD_G(mode);
+    zend_long mode = GUARD_G(mode);
 
     /* none / disabled — completely skip all checking and logging decisions */
-    if (mode == PHPGUARD_MODE_NONE) return 0;
+    if (mode == GUARD_MODE_NONE) return 0;
 
-    if (mode == PHPGUARD_MODE_LOG) return 0;
-    if (mode == PHPGUARD_MODE_BLOCK_ALL) {
+    if (mode == GUARD_MODE_LOG) return 0;
+    if (mode == GUARD_MODE_BLOCK_ALL) {
         if (matched_rule) *matched_rule = "(block_all)";
         return 1;
     }
 
-    PHPGUARD_LOCK();
-    if (phpguard_whitelist_allows(func_name, args_str)) {
+    GUARD_LOCK();
+    if (guard_whitelist_allows(func_name, args_str)) {
         if (matched_rule) *matched_rule = "(whitelist)";
-        PHPGUARD_UNLOCK();
+        GUARD_UNLOCK();
         return 0;
     }
 
@@ -338,7 +338,7 @@ static int phpguard_check_block(const char *func_name, const char *args_str,
             for (int i = 0; i < ri->count; i++) {
                 int idx = ri->indices[i];
                 if (idx < 0 || idx >= rules_count) continue;
-                phpguard_rule *r = &rules[idx];
+                guard_rule *r = &rules[idx];
                 if (!r->regex_ok) continue;
                 if (r->is_wildcard ||
                     regexec(&r->regex, args_str, 0, NULL, 0) == 0) {
@@ -360,11 +360,11 @@ static int phpguard_check_block(const char *func_name, const char *args_str,
             }
         }
     }
-    PHPGUARD_UNLOCK();
+    GUARD_UNLOCK();
     return blocked;
 }
 
-static void phpguard_format_backtrace(smart_str *out)
+static void guard_format_backtrace(smart_str *out)
 {
     zval bt;
     zend_fetch_debug_backtrace(&bt, 0, DEBUG_BACKTRACE_IGNORE_ARGS, 5);
@@ -407,7 +407,7 @@ static void ensure_server_loaded(void)
     zend_string_release(k);
 }
 
-static void phpguard_write_log(
+static void guard_write_log(
     const char *path,
     const char *action,
     const char *rule,
@@ -453,13 +453,13 @@ static void phpguard_write_log(
         }
     }
 
-    zend_string *esc      = phpguard_escape(args_str, strlen(args_str));
-    zend_string *rule_esc = phpguard_escape(rule ? rule : "",
+    zend_string *esc      = guard_escape(args_str, strlen(args_str));
+    zend_string *rule_esc = guard_escape(rule ? rule : "",
                                             rule ? strlen(rule) : 0);
 
     smart_str bt = {0};
-    if (PHPGUARD_G(backtrace) && action && strcmp(action, "BLOCK") == 0) {
-        phpguard_format_backtrace(&bt);
+    if (GUARD_G(backtrace) && action && strcmp(action, "BLOCK") == 0) {
+        guard_format_backtrace(&bt);
         smart_str_0(&bt);
     }
 
@@ -471,7 +471,7 @@ static void phpguard_write_log(
 
     /* Hold a reference to request_id for the duration of fprintf so it
      * cannot be released by shutdown paths while the line is being built. */
-    zend_string *reqid_z = PHPGUARD_G(request_id);
+    zend_string *reqid_z = GUARD_G(request_id);
     if (reqid_z) {
         zend_string_addref(reqid_z);
     }
@@ -480,7 +480,7 @@ static void phpguard_write_log(
     pid_t pid = getpid();
     FILE *fp = fopen(path, "a");
     if (fp) {
-        PHPGUARD_LOG_LOCK();
+        GUARD_LOG_LOCK();
         flock(fileno(fp), LOCK_EX);
 
         fprintf(fp,
@@ -503,7 +503,7 @@ static void phpguard_write_log(
         );
 
         flock(fileno(fp), LOCK_UN);
-        PHPGUARD_LOG_UNLOCK();
+        GUARD_LOG_UNLOCK();
         fclose(fp);
     }
 
@@ -517,11 +517,11 @@ static void phpguard_write_log(
     }
 }
 
-static const char *phpguard_action_for(int block)
+static const char *guard_action_for(int block)
 {
-    if (PHPGUARD_G(mode) == PHPGUARD_MODE_NONE) return "NONE";
+    if (GUARD_G(mode) == GUARD_MODE_NONE) return "NONE";
     if (block) return "BLOCK";
-    if (PHPGUARD_G(mode) == PHPGUARD_MODE_LOG) return "LOG";
+    if (GUARD_G(mode) == GUARD_MODE_LOG) return "LOG";
     return "ALLOW";
 }
 
@@ -529,14 +529,14 @@ typedef void (*zif_handler)(INTERNAL_FUNCTION_PARAMETERS);
 static zif_handler  orig_handlers[10];
 static const char  *hooked_names[10];
 
-static void phpguard_hook_generic(
+static void guard_hook_generic(
     INTERNAL_FUNCTION_PARAMETERS,
     const char *func_name,
     zif_handler orig_handler
 )
 {
-    if (PHPGUARD_G(mode) == PHPGUARD_MODE_DISABLED ||
-        PHPGUARD_G(mode) == PHPGUARD_MODE_NONE) {
+    if (GUARD_G(mode) == GUARD_MODE_DISABLED ||
+        GUARD_G(mode) == GUARD_MODE_NONE) {
         orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
@@ -560,7 +560,7 @@ static void phpguard_hook_generic(
                 smart_str_append_long(&args, Z_LVAL_P(arg));
                 break;
             case IS_DOUBLE:
-                phpguard_append_double(&args, Z_DVAL_P(arg),
+                guard_append_double(&args, Z_DVAL_P(arg),
                                        (int) PG(serialize_precision), 1);
                 break;
             case IS_TRUE:
@@ -591,21 +591,21 @@ static void phpguard_hook_generic(
     const char *args_str = args.s ? ZSTR_VAL(args.s) : "";
 
     const char *rule = "";
-    int block = phpguard_check_block(func_name, args_str, &rule);
+    int block = guard_check_block(func_name, args_str, &rule);
 
-    if (PHPGUARD_G(mode) == PHPGUARD_MODE_LOG) {
+    if (GUARD_G(mode) == GUARD_MODE_LOG) {
         block = 0;
     }
 
     const char *action = block ? "BLOCK" : "LOG";
 
-    phpguard_write_log(PHPGUARD_G(log_file), action, rule,
+    guard_write_log(GUARD_G(log_file), action, rule,
                        func_name, args_str, execute_data, NULL, 0);
 
     if (!block && rule && *rule &&
-        PHPGUARD_G(mode) == PHPGUARD_MODE_BLOCK_PATTERN &&
-        PHPGUARD_G(allow_log_file) && *PHPGUARD_G(allow_log_file)) {
-        phpguard_write_log(PHPGUARD_G(allow_log_file), "ALLOW", rule,
+        GUARD_G(mode) == GUARD_MODE_BLOCK_PATTERN &&
+        GUARD_G(allow_log_file) && *GUARD_G(allow_log_file)) {
+        guard_write_log(GUARD_G(allow_log_file), "ALLOW", rule,
                            func_name, args_str, execute_data, NULL, 0);
     }
 
@@ -615,7 +615,7 @@ static void phpguard_hook_generic(
 
     if (block) {
         zend_throw_error(NULL,
-            "phpguard: %s() blocked by rule '%s'",
+            "guard: %s() blocked by rule '%s'",
             func_name, (rule && *rule) ? rule : "(block)");
         RETURN_THROWS();
     }
@@ -625,7 +625,7 @@ static void phpguard_hook_generic(
 
 #define DEFINE_HOOK(name, idx) \
     static void hook_##name(INTERNAL_FUNCTION_PARAMETERS) { \
-        phpguard_hook_generic(INTERNAL_FUNCTION_PARAM_PASSTHRU, \
+        guard_hook_generic(INTERNAL_FUNCTION_PARAM_PASSTHRU, \
                               #name, orig_handlers[idx]); \
     }
 
@@ -641,9 +641,9 @@ DEFINE_HOOK(dl,          8)
 DEFINE_HOOK(assert,      9)
 
 #if PHP_VERSION_ID < 80000
-static zend_op_array *phpguard_compile_string(zval *source_string, char *filename)
+static zend_op_array *guard_compile_string(zval *source_string, char *filename)
 {
-    if (PHPGUARD_G(mode) == PHPGUARD_MODE_NONE) {
+    if (GUARD_G(mode) == GUARD_MODE_NONE) {
         return orig_compile_string(source_string, filename);
     }
 
@@ -652,31 +652,31 @@ static zend_op_array *phpguard_compile_string(zval *source_string, char *filenam
     const char  *fname = filename ? filename : "(eval)";
 
     const char *rule = "";
-    int block = phpguard_check_block("eval", src, &rule);
-    const char *action = phpguard_action_for(block);
+    int block = guard_check_block("eval", src, &rule);
+    const char *action = guard_action_for(block);
 
-    phpguard_write_log(PHPGUARD_G(log_file), action, rule,
+    guard_write_log(GUARD_G(log_file), action, rule,
                        "eval", src, NULL, fname, 0);
 
-    if (!block && PHPGUARD_G(mode) != PHPGUARD_MODE_LOG &&
-        PHPGUARD_G(allow_log_file) && *PHPGUARD_G(allow_log_file)) {
-        phpguard_write_log(PHPGUARD_G(allow_log_file), "ALLOW", rule,
+    if (!block && GUARD_G(mode) != GUARD_MODE_LOG &&
+        GUARD_G(allow_log_file) && *GUARD_G(allow_log_file)) {
+        guard_write_log(GUARD_G(allow_log_file), "ALLOW", rule,
                            "eval", src, NULL, fname, 0);
     }
     if (str) zend_string_release(str);
 
     if (block) {
         zend_throw_error(NULL,
-            "Security policy: eval() is blocked by php-guard");
+            "Security policy: eval() is blocked by guard");
         return NULL;
     }
     return orig_compile_string(source_string, filename);
 }
 #elif PHP_VERSION_ID < 80200
-static zend_op_array *phpguard_compile_string(zend_string *source_string,
+static zend_op_array *guard_compile_string(zend_string *source_string,
                                                const char *filename)
 {
-    if (PHPGUARD_G(mode) == PHPGUARD_MODE_NONE) {
+    if (GUARD_G(mode) == GUARD_MODE_NONE) {
         return orig_compile_string(source_string, filename);
     }
 
@@ -684,31 +684,31 @@ static zend_op_array *phpguard_compile_string(zend_string *source_string,
     const char *fname = filename ? filename : "(eval)";
 
     const char *rule = "";
-    int block = phpguard_check_block("eval", src, &rule);
-    const char *action = phpguard_action_for(block);
+    int block = guard_check_block("eval", src, &rule);
+    const char *action = guard_action_for(block);
 
-    phpguard_write_log(PHPGUARD_G(log_file), action, rule,
+    guard_write_log(GUARD_G(log_file), action, rule,
                        "eval", src, NULL, fname, 0);
 
-    if (!block && PHPGUARD_G(mode) != PHPGUARD_MODE_LOG &&
-        PHPGUARD_G(allow_log_file) && *PHPGUARD_G(allow_log_file)) {
-        phpguard_write_log(PHPGUARD_G(allow_log_file), "ALLOW", rule,
+    if (!block && GUARD_G(mode) != GUARD_MODE_LOG &&
+        GUARD_G(allow_log_file) && *GUARD_G(allow_log_file)) {
+        guard_write_log(GUARD_G(allow_log_file), "ALLOW", rule,
                            "eval", src, NULL, fname, 0);
     }
 
     if (block) {
         zend_throw_error(NULL,
-            "Security policy: eval() is blocked by php-guard");
+            "Security policy: eval() is blocked by guard");
         return NULL;
     }
     return orig_compile_string(source_string, filename);
 }
 #else
-static zend_op_array *phpguard_compile_string(zend_string *source_string,
+static zend_op_array *guard_compile_string(zend_string *source_string,
                                                const char *filename,
                                                zend_compile_position position)
 {
-    if (PHPGUARD_G(mode) == PHPGUARD_MODE_NONE) {
+    if (GUARD_G(mode) == GUARD_MODE_NONE) {
         return orig_compile_string(source_string, filename, position);
     }
 
@@ -716,62 +716,62 @@ static zend_op_array *phpguard_compile_string(zend_string *source_string,
     const char *fname = filename ? filename : "(eval)";
 
     const char *rule = "";
-    int block = phpguard_check_block("eval", src, &rule);
-    const char *action = phpguard_action_for(block);
+    int block = guard_check_block("eval", src, &rule);
+    const char *action = guard_action_for(block);
 
-    phpguard_write_log(PHPGUARD_G(log_file), action, rule,
+    guard_write_log(GUARD_G(log_file), action, rule,
                        "eval", src, NULL, fname, 0);
 
-    if (!block && PHPGUARD_G(mode) != PHPGUARD_MODE_LOG &&
-        PHPGUARD_G(allow_log_file) && *PHPGUARD_G(allow_log_file)) {
-        phpguard_write_log(PHPGUARD_G(allow_log_file), "ALLOW", rule,
+    if (!block && GUARD_G(mode) != GUARD_MODE_LOG &&
+        GUARD_G(allow_log_file) && *GUARD_G(allow_log_file)) {
+        guard_write_log(GUARD_G(allow_log_file), "ALLOW", rule,
                            "eval", src, NULL, fname, 0);
     }
 
     if (block) {
         zend_throw_error(NULL,
-            "Security policy: eval() is blocked by php-guard");
+            "Security policy: eval() is blocked by guard");
         return NULL;
     }
     return orig_compile_string(source_string, filename, position);
 }
 #endif
 
-ZEND_BEGIN_ARG_INFO_EX(arginfo_phpguard_reload, 0, 0, 0)
+ZEND_BEGIN_ARG_INFO_EX(arginfo_guard_reload, 0, 0, 0)
 ZEND_END_ARG_INFO()
 
-PHP_FUNCTION(phpguard_reload)
+PHP_FUNCTION(guard_reload)
 {
     ZEND_PARSE_PARAMETERS_NONE();
-    phpguard_load_rules();
+    guard_load_rules();
     RETURN_TRUE;
 }
 
-static const zend_function_entry phpguard_functions[] = {
-    PHP_FE(phpguard_reload, arginfo_phpguard_reload)
+static const zend_function_entry guard_functions[] = {
+    PHP_FE(guard_reload, arginfo_guard_reload)
     PHP_FE_END
 };
 
 static PHP_INI_MH(OnUpdateMode)
 {
-    PHPGUARD_G(mode) = PHPGUARD_MODE_NONE;
+    GUARD_G(mode) = GUARD_MODE_NONE;
     if (new_value) {
         const char *v = ZSTR_VAL(new_value);
         if (strcasecmp(v, "block_all") == 0)
-            PHPGUARD_G(mode) = PHPGUARD_MODE_BLOCK_ALL;
+            GUARD_G(mode) = GUARD_MODE_BLOCK_ALL;
         else if (strcasecmp(v, "block_pattern") == 0)
-            PHPGUARD_G(mode) = PHPGUARD_MODE_BLOCK_PATTERN;
+            GUARD_G(mode) = GUARD_MODE_BLOCK_PATTERN;
         else if (strcasecmp(v, "log") == 0)
-            PHPGUARD_G(mode) = PHPGUARD_MODE_LOG;
+            GUARD_G(mode) = GUARD_MODE_LOG;
     }
 
     return SUCCESS;
 }
 
-PHP_MINIT_FUNCTION(phpguard)
+PHP_MINIT_FUNCTION(guard)
 {
     REGISTER_INI_ENTRIES();
-    phpguard_load_rules();
+    guard_load_rules();
 
     const char *names[10] = {
         "exec","system","shell_exec","passthru","proc_open",
@@ -792,11 +792,11 @@ PHP_MINIT_FUNCTION(phpguard)
     }
 
     orig_compile_string = zend_compile_string;
-    zend_compile_string = phpguard_compile_string;
+    zend_compile_string = guard_compile_string;
     return SUCCESS;
 }
 
-PHP_MSHUTDOWN_FUNCTION(phpguard)
+PHP_MSHUTDOWN_FUNCTION(guard)
 {
     const char *names[10] = {
         "exec","system","shell_exec","passthru","proc_open",
@@ -809,12 +809,12 @@ PHP_MSHUTDOWN_FUNCTION(phpguard)
             func->internal_function.handler = orig_handlers[i];
     }
     if (orig_compile_string) zend_compile_string = orig_compile_string;
-    phpguard_free_rules();
+    guard_free_rules();
     UNREGISTER_INI_ENTRIES();
     return SUCCESS;
 }
 
-PHP_RINIT_FUNCTION(phpguard)
+PHP_RINIT_FUNCTION(guard)
 {
 #if defined(ZTS) && PHP_VERSION_ID < 80000
     ZEND_TSRMLS_CACHE_UPDATE();
@@ -824,13 +824,13 @@ PHP_RINIT_FUNCTION(phpguard)
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     unsigned long long ns = (unsigned long long)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
-    unsigned long long cnt = atomic_fetch_add(&phpguard_request_counter, 1);
+    unsigned long long cnt = atomic_fetch_add(&guard_request_counter, 1);
 
     char buf[96];
     int n = snprintf(buf, sizeof(buf), "%d-%llu-%llu",
                      (int)getpid(), ns, cnt);
-    if (PHPGUARD_G(request_id)) zend_string_release(PHPGUARD_G(request_id));
-    PHPGUARD_G(request_id) = zend_string_init(buf, n > 0 ? n : 0, 0);
+    if (GUARD_G(request_id)) zend_string_release(GUARD_G(request_id));
+    GUARD_G(request_id) = zend_string_init(buf, n > 0 ? n : 0, 0);
 
     /* Auto-reload when rules or whitelist file mtime changes */
     static time_t last_rules_mtime = 0;
@@ -838,7 +838,7 @@ PHP_RINIT_FUNCTION(phpguard)
     struct stat st;
     int need_reload = 0;
 
-    const char *rules_path = PHPGUARD_G(rules_file);
+    const char *rules_path = GUARD_G(rules_file);
     if (rules_path && *rules_path && stat(rules_path, &st) == 0) {
         if (st.st_mtime != last_rules_mtime) {
             need_reload = 1;
@@ -846,7 +846,7 @@ PHP_RINIT_FUNCTION(phpguard)
         }
     }
 
-    const char *wl_path = PHPGUARD_G(whitelist_file);
+    const char *wl_path = GUARD_G(whitelist_file);
     if (wl_path && *wl_path && stat(wl_path, &st) == 0) {
         if (st.st_mtime != last_whitelist_mtime) {
             need_reload = 1;
@@ -855,37 +855,37 @@ PHP_RINIT_FUNCTION(phpguard)
     }
 
     if (need_reload) {
-        phpguard_load_rules();
+        guard_load_rules();
     }
     return SUCCESS;
 }
 
-PHP_RSHUTDOWN_FUNCTION(phpguard)
+PHP_RSHUTDOWN_FUNCTION(guard)
 {
-    if (PHPGUARD_G(request_id)) {
-        zend_string_release(PHPGUARD_G(request_id));
-        PHPGUARD_G(request_id) = NULL;
+    if (GUARD_G(request_id)) {
+        zend_string_release(GUARD_G(request_id));
+        GUARD_G(request_id) = NULL;
     }
     return SUCCESS;
 }
 
-zend_module_entry phpguard_module_entry = {
+zend_module_entry guard_module_entry = {
     STANDARD_MODULE_HEADER,
-    "php-guard",
-    phpguard_functions,
-    PHP_MINIT(phpguard),
-    PHP_MSHUTDOWN(phpguard),
-    PHP_RINIT(phpguard),
-    PHP_RSHUTDOWN(phpguard),
+    "guard",
+    guard_functions,
+    PHP_MINIT(guard),
+    PHP_MSHUTDOWN(guard),
+    PHP_RINIT(guard),
+    PHP_RSHUTDOWN(guard),
     NULL,
-    PHPGUARD_VERSION,
-    PHP_MODULE_GLOBALS(phpguard),
-    PHP_GINIT(phpguard),
+    GUARD_VERSION,
+    PHP_MODULE_GLOBALS(guard),
+    PHP_GINIT(guard),
     NULL,
     NULL,
     STANDARD_MODULE_PROPERTIES_EX
 };
 
-#ifdef COMPILE_DL_PHPGUARD
-ZEND_GET_MODULE(phpguard)
+#ifdef COMPILE_DL_GUARD
+ZEND_GET_MODULE(guard)
 #endif
