@@ -66,13 +66,13 @@ Cały kod źródłowy znajduje się w plikach towarzyszących:
 
 | Plik | Opis |
 |------|------|
-| [../phpguard.c](phpguard.c) | Pełny kod C rozszerzenia (v1.1.0) |
-| [../config.m4](config.m4) | Konfiguracja Autotools |
-| [../phpguard-notifier.py](phpguard-notifier.py) | Demon notifiera WeCom |
-| [../build.sh](build.sh) | Skrypt budowania wielowersyjnego |
-| [../Makefile](Makefile) | Alternatywny Makefile wielowersyjny |
-| [../notifier.env.example](notifier.env.example) | Przykładowy plik środowiska notifiera |
-| [../debian/](debian/) | Szablony pakietu Debian |
+| [phpguard.c](../phpguard.c) | Pełny kod C rozszerzenia (v1.1.0) |
+| [config.m4](../config.m4) | Konfiguracja Autotools |
+| [phpguard-notifier.py](../phpguard-notifier.py) | Demon notifiera WeCom |
+| [build.sh](../build.sh) | Skrypt budowania wielowersyjnego |
+| [Makefile](../Makefile) | Alternatywny Makefile wielowersyjny |
+| [notifier.env.example](../notifier.env.example) | Przykładowy plik środowiska notifiera |
+| [debian/](../debian/) | Szablony pakietu Debian |
 
 ## Konfiguracja
 
@@ -131,7 +131,7 @@ Wpisy na whiteliście mają pierwszeństwo przed blacklistą.
 
 ## Notifier WeCom
 
-Zobacz [../phpguard-notifier.py](phpguard-notifier.py) oraz [../notifier.env.example](notifier.env.example).
+Zobacz [phpguard-notifier.py](../phpguard-notifier.py) oraz [notifier.env.example](../notifier.env.example).
 
 Kluczowe zachowanie:
 
@@ -182,7 +182,7 @@ Po zbudowaniu skopiuj `.so` do katalogu rozszerzeń i zrestartuj PHP-FPM.
 
 ## Paczka .deb
 
-Szablony znajdują się w [../debian/](debian/). Zalecane jest osobne paczka na wersję PHP (`phpguard8.6`, `phpguard8.1` itd.).
+Szablony znajdują się w [debian/](../debian/). Zalecane jest osobne paczka na wersję PHP (`phpguard8.6`, `phpguard8.1` itd.).
 
 ## Wydajność
 

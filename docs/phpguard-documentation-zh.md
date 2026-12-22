@@ -66,13 +66,13 @@ phpguard 拦截以下内部函数：
 
 | 文件 | 说明 |
 |------|------|
-| [../phpguard.c](phpguard.c) | 完整 C 扩展源码（v1.1.0） |
-| [../config.m4](config.m4) | Autotools 配置 |
-| [../phpguard-notifier.py](phpguard-notifier.py) | 企业微信通知守护进程 |
-| [../build.sh](build.sh) | 多版本构建脚本 |
-| [../Makefile](Makefile) | 替代多版本 Makefile |
-| [../notifier.env.example](notifier.env.example) | 通知器环境文件示例 |
-| [../debian/](debian/) | Debian 打包模板 |
+| [phpguard.c](../phpguard.c) | 完整 C 扩展源码（v1.1.0） |
+| [config.m4](../config.m4) | Autotools 配置 |
+| [phpguard-notifier.py](../phpguard-notifier.py) | 企业微信通知守护进程 |
+| [build.sh](../build.sh) | 多版本构建脚本 |
+| [Makefile](../Makefile) | 替代多版本 Makefile |
+| [notifier.env.example](../notifier.env.example) | 通知器环境文件示例 |
+| [debian/](../debian/) | Debian 打包模板 |
 
 ## 配置
 
@@ -131,7 +131,7 @@ shell_exec  .*
 
 ## 企业微信通知器
 
-参见 [../phpguard-notifier.py](phpguard-notifier.py) 和 [../notifier.env.example](notifier.env.example)。
+参见 [phpguard-notifier.py](../phpguard-notifier.py) 和 [notifier.env.example](../notifier.env.example)。
 
 主要行为：
 
@@ -182,7 +182,7 @@ chmod +x build.sh
 
 ## Debian 打包
 
-模板位于 [../debian/](debian/)。推荐为每个 PHP 版本单独打包（`phpguard8.6`、`phpguard8.1` 等）。
+模板位于 [debian/](../debian/)。推荐为每个 PHP 版本单独打包（`phpguard8.6`、`phpguard8.1` 等）。
 
 ## 性能
 
