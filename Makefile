@@ -9,7 +9,7 @@
 PHP_VERSIONS := $(shell ls /usr/bin/phpize[0-9]* 2>/dev/null \
                    | sed 's|.*/phpize||' | sort -V)
 
-EXT_NAME     := phpguard
+EXT_NAME     := php-guard
 MODS_AVAIL   := /etc/php/$(1)/mods-available
 CONF_D       := /etc/php/$(1)/$(2)/conf.d
 EXT_DIR      := $(shell php-config$(1) --extension-dir 2>/dev/null)
@@ -35,7 +35,7 @@ build-%:
 	@mkdir -p build/php$*
 	@cp phpguard.c config.m4 build/php$*/
 	cd build/php$* && phpize$* && \
-	./configure --with-php-config=php-config$* --enable-phpguard && \
+	./configure --with-php-config=php-config$* --enable-php-guard && \
 	$(MAKE) -j$$(nproc)
 
 clean:
@@ -47,7 +47,7 @@ clean:
 install: $(addprefix install-,$(PHP_VERSIONS))
 
 install-%: build-%
-	@echo "=== Installing phpguard for PHP $* ==="
+	@echo "=== Installing php-guard for PHP $* ==="
 	@extdir=$$(php-config$* --extension-dir 2>/dev/null); \
 	if [ -z "$$extdir" ]; then \
 		echo "ERROR: cannot determine extension directory for PHP $*"; \
@@ -79,7 +79,7 @@ install-%: build-%
 uninstall: $(addprefix uninstall-,$(PHP_VERSIONS))
 
 uninstall-%: disable-%
-	@echo "=== Uninstalling phpguard for PHP $* ==="
+	@echo "=== Uninstalling php-guard for PHP $* ==="
 	@extdir=$$(php-config$* --extension-dir 2>/dev/null); \
 	if [ -n "$$extdir" ] && [ -f "$$extdir/$(EXT_NAME).so" ]; then \
 		rm -f "$$extdir/$(EXT_NAME).so"; \
@@ -97,7 +97,7 @@ uninstall-%: disable-%
 enable: $(addprefix enable-,$(PHP_VERSIONS))
 
 enable-%:
-	@echo "=== Enabling phpguard for PHP $* ==="
+	@echo "=== Enabling php-guard for PHP $* ==="
 	@mods="/etc/php/$*/mods-available"; \
 	if [ ! -f "$$mods/$(EXT_NAME).ini" ]; then \
 		printf 'extension=%s.so\n' "$(EXT_NAME)" \
@@ -116,7 +116,7 @@ enable-%:
 disable: $(addprefix disable-,$(PHP_VERSIONS))
 
 disable-%:
-	@echo "=== Disabling phpguard for PHP $* ==="
+	@echo "=== Disabling php-guard for PHP $* ==="
 	@for sapi in cli fpm cgi apache2; do \
 		link="/etc/php/$*/$$sapi/conf.d/20-$(EXT_NAME).ini"; \
 		if [ -L "$$link" ]; then \
