@@ -656,7 +656,7 @@ PHP_MINIT_FUNCTION(phpguard)
     };
     for (int i = 0; i < 10; i++) {
         zend_function *func = zend_hash_str_find_ptr(
-            EG(function_table), names[i], strlen(names[i]));
+            CG(function_table), names[i], strlen(names[i]));
         if (func && func->type == ZEND_INTERNAL_FUNCTION) {
             orig_handlers[i] = func->internal_function.handler;
             hooked_names[i]  = names[i];
@@ -677,7 +677,7 @@ PHP_MSHUTDOWN_FUNCTION(phpguard)
     };
     for (int i = 0; i < 10; i++) {
         zend_function *func = zend_hash_str_find_ptr(
-            EG(function_table), names[i], strlen(names[i]));
+            CG(function_table), names[i], strlen(names[i]));
         if (func && func->type == ZEND_INTERNAL_FUNCTION && orig_handlers[i])
             func->internal_function.handler = orig_handlers[i];
     }
