@@ -43,9 +43,10 @@ jobs:
       - name: Prepare gdb (debug) environment
         run: |
           sudo apt-get install -y gdb
-
           gdb --version | head -n 1
 
+      - name: Smoke test (with gdb backtrace on crash)
+        run: |
           set +e
 
           # Runs "$@" normally; on non-zero exit, re-runs under gdb and prints bt full.
@@ -74,8 +75,6 @@ jobs:
             return "$code"
           }
 
-      - name: Smoke test (with gdb backtrace on crash)
-        run: |
           run_with_gdb "php -m" \
             php -d extension=./modules/phpguard.so -m
           RC_M=$?
@@ -91,6 +90,34 @@ jobs:
 
       - name: Functional tests (with gdb backtrace on crash)
         run: |
+          set +e
+
+          # Runs "$@" normally; on non-zero exit, re-runs under gdb and prints bt full.
+          run_with_gdb() {
+            local label="$1"; shift
+            echo "::group::Smoke test: $label"
+            "$@" 2>&1 | tee /tmp/smoke.log
+            local code=${PIPESTATUS[0]}
+            echo "--- exit code: $code ---"
+            echo "::endgroup::"
+
+            if [ "$code" -ne 0 ]; then
+            echo "::group::gdb backtrace: $label (exit=$code)"
+            USE_ZEND_ALLOC=0 ZEND_DONT_UNLOAD_MODULES=1 \
+            gdb --batch \
+            -ex "set pagination off" \
+            -ex "set print frame-arguments all" \
+            -ex "run" \
+            -ex "bt full" \
+            -ex "info registers" \
+            -ex "x/16i \$pc" \
+            -ex "quit" \
+            --args "$@" 2>&1 || true
+            echo "::endgroup::"
+            fi
+            return "$code"
+          }
+
           run_with_gdb "php -m" \
           php -d extension=./modules/phpguard.so -m \
               -d phpguard.mode=log \
