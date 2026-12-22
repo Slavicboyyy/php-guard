@@ -66,13 +66,13 @@ All source is provided as companion files:
 
 | File | Description |
 |------|-------------|
-| [code/phpguard.c](code/phpguard.c) | Full C extension source (v1.1.0) |
-| [code/config.m4](code/config.m4) | Autotools configuration |
-| [code/phpguard-notifier.py](code/phpguard-notifier.py) | WeCom notifier daemon |
-| [code/build.sh](code/build.sh) | Multi-version build script |
-| [code/Makefile](code/Makefile) | Alternative multi-version Makefile |
-| [code/notifier.env.example](code/notifier.env.example) | Example environment file for the notifier |
-| [code/debian/](code/debian/) | Debian packaging templates |
+| [../phpguard.c](phpguard.c) | Full C extension source (v1.1.0) |
+| [../config.m4](config.m4) | Autotools configuration |
+| [../phpguard-notifier.py](phpguard-notifier.py) | WeCom notifier daemon |
+| [../build.sh](build.sh) | Multi-version build script |
+| [../Makefile](Makefile) | Alternative multi-version Makefile |
+| [../notifier.env.example](notifier.env.example) | Example environment file for the notifier |
+| [../debian/](debian/) | Debian packaging templates |
 
 ## Configuration
 
@@ -131,7 +131,7 @@ Whitelist entries override blacklist matches for the same function.
 
 ## WeCom Notifier
 
-See [code/phpguard-notifier.py](code/phpguard-notifier.py) and [code/notifier.env.example](code/notifier.env.example).
+See [../phpguard-notifier.py](phpguard-notifier.py) and [../notifier.env.example](notifier.env.example).
 
 Key behaviour:
 
@@ -175,9 +175,9 @@ sudo make install
 ### Multi-version build
 
 ```bash
-chmod +x code/build.sh
-./code/build.sh              # all detected versions
-./code/build.sh 8.1 8.6      # selected versions
+chmod +x build.sh
+./build.sh              # all detected versions
+./build.sh 8.1 8.6      # selected versions
 ```
 
 After building, install the `.so` into the correct extension directory:
@@ -190,7 +190,7 @@ Then add `extension=phpguard.so` to the relevant `php.ini` and restart PHP-FPM /
 
 ## Debian Packaging
 
-Templates are in [code/debian/](code/debian/). Recommended approach: one package per PHP version (`phpguard8.6`, `phpguard8.1`, …).
+Templates are in [../debian/](debian/). Recommended approach: one package per PHP version (`phpguard8.6`, `phpguard8.1`, …).
 
 Example build for PHP 8.6:
 

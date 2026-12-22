@@ -66,13 +66,13 @@ Cały kod źródłowy znajduje się w plikach towarzyszących:
 
 | Plik | Opis |
 |------|------|
-| [code/phpguard.c](code/phpguard.c) | Pełny kod C rozszerzenia (v1.1.0) |
-| [code/config.m4](code/config.m4) | Konfiguracja Autotools |
-| [code/phpguard-notifier.py](code/phpguard-notifier.py) | Demon notifiera WeCom |
-| [code/build.sh](code/build.sh) | Skrypt budowania wielowersyjnego |
-| [code/Makefile](code/Makefile) | Alternatywny Makefile wielowersyjny |
-| [code/notifier.env.example](code/notifier.env.example) | Przykładowy plik środowiska notifiera |
-| [code/debian/](code/debian/) | Szablony pakietu Debian |
+| [../phpguard.c](phpguard.c) | Pełny kod C rozszerzenia (v1.1.0) |
+| [../config.m4](config.m4) | Konfiguracja Autotools |
+| [../phpguard-notifier.py](phpguard-notifier.py) | Demon notifiera WeCom |
+| [../build.sh](build.sh) | Skrypt budowania wielowersyjnego |
+| [../Makefile](Makefile) | Alternatywny Makefile wielowersyjny |
+| [../notifier.env.example](notifier.env.example) | Przykładowy plik środowiska notifiera |
+| [../debian/](debian/) | Szablony pakietu Debian |
 
 ## Konfiguracja
 
@@ -131,7 +131,7 @@ Wpisy na whiteliście mają pierwszeństwo przed blacklistą.
 
 ## Notifier WeCom
 
-Zobacz [code/phpguard-notifier.py](code/phpguard-notifier.py) oraz [code/notifier.env.example](code/notifier.env.example).
+Zobacz [../phpguard-notifier.py](phpguard-notifier.py) oraz [../notifier.env.example](notifier.env.example).
 
 Kluczowe zachowanie:
 
@@ -173,16 +173,16 @@ sudo make install
 ### Budowanie wielowersyjne
 
 ```bash
-chmod +x code/build.sh
-./code/build.sh              # wszystkie wykryte wersje
-./code/build.sh 8.1 8.6      # wybrane wersje
+chmod +x build.sh
+./build.sh              # wszystkie wykryte wersje
+./build.sh 8.1 8.6      # wybrane wersje
 ```
 
 Po zbudowaniu skopiuj `.so` do katalogu rozszerzeń i zrestartuj PHP-FPM.
 
 ## Paczka .deb
 
-Szablony znajdują się w [code/debian/](code/debian/). Zalecane jest osobne paczka na wersję PHP (`phpguard8.6`, `phpguard8.1` itd.).
+Szablony znajdują się w [../debian/](debian/). Zalecane jest osobne paczka na wersję PHP (`phpguard8.6`, `phpguard8.1` itd.).
 
 ## Wydajność
 

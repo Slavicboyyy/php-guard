@@ -66,13 +66,13 @@ phpguard 拦截以下内部函数：
 
 | 文件 | 说明 |
 |------|------|
-| [code/phpguard.c](code/phpguard.c) | 完整 C 扩展源码（v1.1.0） |
-| [code/config.m4](code/config.m4) | Autotools 配置 |
-| [code/phpguard-notifier.py](code/phpguard-notifier.py) | 企业微信通知守护进程 |
-| [code/build.sh](code/build.sh) | 多版本构建脚本 |
-| [code/Makefile](code/Makefile) | 替代多版本 Makefile |
-| [code/notifier.env.example](code/notifier.env.example) | 通知器环境文件示例 |
-| [code/debian/](code/debian/) | Debian 打包模板 |
+| [../phpguard.c](phpguard.c) | 完整 C 扩展源码（v1.1.0） |
+| [../config.m4](config.m4) | Autotools 配置 |
+| [../phpguard-notifier.py](phpguard-notifier.py) | 企业微信通知守护进程 |
+| [../build.sh](build.sh) | 多版本构建脚本 |
+| [../Makefile](Makefile) | 替代多版本 Makefile |
+| [../notifier.env.example](notifier.env.example) | 通知器环境文件示例 |
+| [../debian/](debian/) | Debian 打包模板 |
 
 ## 配置
 
@@ -131,7 +131,7 @@ shell_exec  .*
 
 ## 企业微信通知器
 
-参见 [code/phpguard-notifier.py](code/phpguard-notifier.py) 和 [code/notifier.env.example](code/notifier.env.example)。
+参见 [../phpguard-notifier.py](phpguard-notifier.py) 和 [../notifier.env.example](notifier.env.example)。
 
 主要行为：
 
@@ -173,16 +173,16 @@ sudo make install
 ### 多版本构建
 
 ```bash
-chmod +x code/build.sh
-./code/build.sh              # 所有检测到的版本
-./code/build.sh 8.1 8.6      # 指定版本
+chmod +x build.sh
+./build.sh              # 所有检测到的版本
+./build.sh 8.1 8.6      # 指定版本
 ```
 
 构建完成后将 `.so` 复制到对应扩展目录并重启 PHP。
 
 ## Debian 打包
 
-模板位于 [code/debian/](code/debian/)。推荐为每个 PHP 版本单独打包（`phpguard8.6`、`phpguard8.1` 等）。
+模板位于 [../debian/](debian/)。推荐为每个 PHP 版本单独打包（`phpguard8.6`、`phpguard8.1` 等）。
 
 ## 性能
 
