@@ -1,1 +1,2 @@
-usr/lib/php/*/php-guard.so
+mod modules/guard.so
+mod debian/guard.ini
