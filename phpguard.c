@@ -404,22 +404,34 @@ static void phpguard_write_log(
     zend_string *ua   = get_server_var("HTTP_USER_AGENT");
 
     const char *file = alt_file ? alt_file : "(unknown)";
-    uint32_t line = alt_line;
+    uint32_t line    = alt_line;
 
-    if (execute_data && execute_data->func &&
-        execute_data->func->op_array.filename) {
-        file = ZSTR_VAL(execute_data->func->op_array.filename);
-    }
-    if (execute_data && execute_data->opline) {
-        line = execute_data->opline->lineno;
+    /* Walk up to the nearest USER frame so that file/line are valid even
+     * when the hooked function is an internal function (shell_exec, exec,
+     * system, ...).  Only access op_array.* on ZEND_USER_FUNCTION frames;
+     * zend_function is a union and internal_function has different fields
+     * at the op_array.filename offset. */
+    {
+        zend_execute_data *ex = execute_data;
+        while (ex) {
+            if (ex->func && ex->func->type == ZEND_USER_FUNCTION &&
+                ex->func->op_array.filename) {
+                file = ZSTR_VAL(ex->func->op_array.filename);
+                if (ex->opline) {
+                    line = ex->opline->lineno;
+                }
+                break;
+            }
+            ex = ex->prev_execute_data;
+        }
     }
 
-    zend_string *esc = phpguard_escape(args_str, strlen(args_str));
+    zend_string *esc      = phpguard_escape(args_str, strlen(args_str));
     zend_string *rule_esc = phpguard_escape(rule ? rule : "",
                                             rule ? strlen(rule) : 0);
 
     smart_str bt = {0};
-    if (PHPGUARD_G(backtrace) && strcmp(action, "BLOCK") == 0) {
+    if (PHPGUARD_G(backtrace) && action && strcmp(action, "BLOCK") == 0) {
         phpguard_format_backtrace(&bt);
         smart_str_0(&bt);
     }
@@ -430,9 +442,13 @@ static void phpguard_write_log(
     char tb[64];
     strftime(tb, sizeof(tb), "%Y-%m-%d %H:%M:%S", &tm_buf);
 
-    const char *reqid = PHPGUARD_G(request_id)
-        ? ZSTR_VAL(PHPGUARD_G(request_id))
-        : "-";
+    /* Hold a reference to request_id for the duration of fprintf so it
+     * cannot be released by shutdown paths while the line is being built. */
+    zend_string *reqid_z = PHPGUARD_G(request_id);
+    if (reqid_z) {
+        zend_string_addref(reqid_z);
+    }
+    const char *reqid = (reqid_z && ZSTR_VAL(reqid_z)) ? ZSTR_VAL(reqid_z) : "-";
 
     pid_t pid = getpid();
     FILE *fp = fopen(path, "a");
@@ -450,13 +466,13 @@ static void phpguard_write_log(
             uri  ? ZSTR_VAL(uri)  : "-",
             meth ? ZSTR_VAL(meth) : "-",
             ua   ? ZSTR_VAL(ua)   : "-",
-            func_name,
+            (func_name && *func_name) ? func_name : "-",
             ZSTR_VAL(esc),
             file,
             line,
-            action,
+            (action && *action) ? action : "-",
             ZSTR_VAL(rule_esc),
-            bt.s ? ZSTR_VAL(bt.s) : ""
+            (bt.s && ZSTR_VAL(bt.s)) ? ZSTR_VAL(bt.s) : ""
         );
 
         flock(fileno(fp), LOCK_UN);
@@ -464,12 +480,13 @@ static void phpguard_write_log(
         fclose(fp);
     }
 
-    /* esc and rule_esc must be released AFTER fprintf — they own the
-     * buffers used by fprintf. */
     zend_string_release(esc);
     zend_string_release(rule_esc);
     if (bt.s) {
         zend_string_release(bt.s);
+    }
+    if (reqid_z) {
+        zend_string_release(reqid_z);
     }
 }
 
