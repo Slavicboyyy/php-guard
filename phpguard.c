@@ -605,6 +605,9 @@ static zend_op_array *phpguard_compile_string(zend_string *source_string,
 }
 #endif
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_phpguard_reload, 0, 0, 0)
+ZEND_END_ARG_INFO()
+
 PHP_FUNCTION(phpguard_reload)
 {
     ZEND_PARSE_PARAMETERS_NONE();
@@ -613,7 +616,7 @@ PHP_FUNCTION(phpguard_reload)
 }
 
 static const zend_function_entry phpguard_functions[] = {
-    PHP_FE(phpguard_reload, NULL)
+    PHP_FE(phpguard_reload, arginfo_phpguard_reload)
     PHP_FE_END
 };
 
