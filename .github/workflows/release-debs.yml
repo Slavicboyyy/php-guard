@@ -23,22 +23,132 @@ jobs:
           - ubuntu: jammy
             runner: ubuntu-22.04
             php: '7.1'
-          # ... repeat for every PHP version you support on 22.04 ...
+          - ubuntu: jammy
+            runner: ubuntu-22.04
+            php: '7.2'
+          - ubuntu: jammy
+            runner: ubuntu-22.04
+            php: '7.3'
+          - ubuntu: jammy
+            runner: ubuntu-22.04
+            php: '7.4'
+          - ubuntu: jammy
+            runner: ubuntu-22.04
+            php: '8.0'
+          - ubuntu: jammy
+            runner: ubuntu-22.04
+            php: '8.1'
+          - ubuntu: jammy
+            runner: ubuntu-22.04
+            php: '8.2'
+          - ubuntu: jammy
+            runner: ubuntu-22.04
+            php: '8.3'
+          - ubuntu: jammy
+            runner: ubuntu-22.04
+            php: '8.4'
+          - ubuntu: jammy
+            runner: ubuntu-22.04
+            php: '8.5'
           - ubuntu: jammy
             runner: ubuntu-22.04
             php: '8.6'
-
+          - ubuntu: jammy
+            runner: ubuntu-22.04
+            php: '8.7'
           # Ubuntu 24.04 (noble)
           - ubuntu: noble
             runner: ubuntu-24.04
+            php: '7.0'
+          - ubuntu: noble
+            runner: ubuntu-24.04
+            php: '7.1'
+          - ubuntu: noble
+            runner: ubuntu-24.04
+            php: '7.2'
+          - ubuntu: noble
+            runner: ubuntu-24.04
+            php: '7.3'
+          - ubuntu: noble
+            runner: ubuntu-24.04
+            php: '7.4'
+          - ubuntu: noble
+            runner: ubuntu-24.04
             php: '8.0'
-          # ... repeat for 24.04 ...
-
+          - ubuntu: noble
+            runner: ubuntu-24.04
+            php: '8.1'
+          - ubuntu: noble
+            runner: ubuntu-24.04
+            php: '8.2'
+          - ubuntu: noble
+            runner: ubuntu-24.04
+            php: '8.3'
+          - ubuntu: noble
+            runner: ubuntu-24.04
+            php: '8.4'
+          - ubuntu: noble
+            runner: ubuntu-24.04
+            php: '8.5'
+          - ubuntu: noble
+            runner: ubuntu-24.04
+            php: '8.6'
+          - ubuntu: noble
+            runner: ubuntu-24.04
+            php: '8.7'
           # Ubuntu 26.04 (resolute) — use a container until the runner exists
           - ubuntu: resolute
             runner: ubuntu-latest
+            php: '7.0'
+            container: 'ubuntu:26.04'
+           - ubuntu: resolute
+            runner: ubuntu-latest
+            php: '7.1'
+            container: 'ubuntu:26.04'
+           - ubuntu: resolute
+            runner: ubuntu-latest
+            php: '7.2'
+            container: 'ubuntu:26.04'
+           - ubuntu: resolute
+            runner: ubuntu-latest
+            php: '7.3'
+            container: 'ubuntu:26.04'
+           - ubuntu: resolute
+            runner: ubuntu-latest
+            php: '7.4'
+            container: 'ubuntu:26.04'
+           - ubuntu: resolute
+            runner: ubuntu-latest
+            php: '8.0'
+            container: 'ubuntu:26.04'
+           - ubuntu: resolute
+            runner: ubuntu-latest
+            php: '8.1'
+            container: 'ubuntu:26.04'
+           - ubuntu: resolute
+            runner: ubuntu-latest
+            php: '8.2'
+            container: 'ubuntu:26.04'
+           - ubuntu: resolute
+            runner: ubuntu-latest
+            php: '8.3'
+            container: 'ubuntu:26.04'
+           - ubuntu: resolute
+            runner: ubuntu-latest
+            php: '8.4'
+            container: 'ubuntu:26.04'
+           - ubuntu: resolute
+            runner: ubuntu-latest
+            php: '8.5'
+            container: 'ubuntu:26.04'
+           - ubuntu: resolute
+            runner: ubuntu-latest
             php: '8.6'
             container: 'ubuntu:26.04'
+           - ubuntu: resolute
+            runner: ubuntu-latest
+            php: '8.7'
+            container: 'ubuntu:26.04'       
 
     # Use a container for the 26.04 row; other rows run directly on the runner.
     container: ${{ matrix.container }}
