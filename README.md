@@ -1,6 +1,6 @@
-# phpguard
+# php-guard
 
-**phpguard** is a PHP extension that hooks a set of dangerous functions and `eval()`, logs every call, and can optionally block them according to configurable POSIX Extended Regular Expression rules.  
+**php-guard** is a PHP extension that hooks a set of dangerous functions and `eval()`, logs every call, and can optionally block them according to configurable POSIX Extended Regular Expression rules.  
 It supports PHP 7.0 through 8.7 (including the current git master).
 
 ## Features
@@ -23,9 +23,9 @@ PHP 7.0 through 8.7 (including the current git master). The extension is regular
 Complete documentation is available in three languages.  
 Choose the one that suits you:
 
-- [English documentation](docs/phpguard-documentation-en.md)
-- [Polish documentation](docs/phpguard-documentation-pl.md)
-- [Chinese documentation](docs/phpguard-documentation-zh.md)
+- [English documentation](docs/php-guard-documentation-en.md)
+- [Polish documentation](docs/php-guard-documentation-pl.md)
+- [Chinese documentation](docs/php-guard-documentation-zh.md)
 
 The documentation covers:
 
@@ -51,20 +51,20 @@ or build for selected PHP versions only:
 ```
 2. **Install the compiled** `.so` **file** into the PHP extension directory:
 ```bash
-sudo cp build/php8.6/modules/phpguard.so "$(php-config8.6 --extension-dir)/"
+sudo cp build/php8.6/modules/php-guard.so "$(php-config8.6 --extension-dir)/"
 ```
 3. **Enable the extension** by adding the following line to the relevant php.ini:
 ```ini
-extension=phpguard.so
+extension=php-guard.so
 ```
-4. **Configure** `phpguard.mode` and the rule/whitelist file paths as needed.
+4. **Configure** `guard.mode` and the rule/whitelist file paths as needed.
 For full configuration examples and explanations, see the documentation linked above.
 
 ## Repository Contents
-* `phpguard.c` – main C extension source
+* `guard.c` – main C extension source
 * `config.m4` – Autotools configuration
 * `build.sh` – multi-version build script
-* `phpguard-notifier.py` – WeCom notifier daemon
+* `guard-notifier.py` – WeCom notifier daemon
 * `notifier.env.example` – example environment file for the notifier
 * `docs/` – detailed documentation in English, Polish, and Chinese
 * `debian/` – Debian packaging templates
