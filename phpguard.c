@@ -49,6 +49,17 @@ static pthread_mutex_t phpguard_log_mutex = PTHREAD_MUTEX_INITIALIZER;
 #define PHPGUARD_LOG_UNLOCK() pthread_mutex_unlock(&phpguard_log_mutex)
 
 #if PHP_VERSION_ID < 80000
+#ifndef RETURN_THROWS
+#define RETURN_THROWS() return
+#endif
+#ifndef ZEND_PARSE_PARAMETERS_NONE
+#define ZEND_PARSE_PARAMETERS_NONE() \
+    do { \
+        if (zend_parse_parameters_none() == FAILURE) { \
+            return; \
+        } \
+    } while (0)
+#endif
 typedef zend_op_array *(*phpguard_compile_string_t)(zval *, char *);
 #elif PHP_VERSION_ID < 80200
 typedef zend_op_array *(*phpguard_compile_string_t)(zend_string *, const char *);
