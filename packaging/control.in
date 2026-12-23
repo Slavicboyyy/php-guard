@@ -1,41 +1,14 @@
-Source: php-guard
+Package: php@PHP_VER@-guard
+Version: @DEB_VERSION@
+Architecture: @ARCH@
+Maintainer: Wieslaw Golec <wieslawgolec@crazysales.com.au>
 Section: php
 Priority: optional
-Maintainer: Wieslaw Golec <wieslawgolec@crazysales.com.au>
-Build-Depends: debhelper-compat (= 13), dh-php (>= 4.0), php-all-dev
-Standards-Version: 4.6.2
 Homepage: https://github.com/wieslawgolec/php-guard
-Rules-Requires-Root: no
-
-X-PHP-Versions: 7.0 7.1 7.2 7.3 7.4 8.0 8.1 8.2 8.3 8.4 8.5 8.6 8.7
-X-PHP-Default-Version: 8.6
-
-Package: php-guard
-Architecture: all
-Depends: ${misc:Depends}, php-guard-common, php${php:Version}-guard
-Description: PHP security guard extension (default PHP version)
- php-guard hooks dangerous functions (exec, system, shell_exec, passthru,
- proc_open, popen, pcntl_exec, putenv, dl, assert) and eval(), logs every
- call, and can optionally block them according to configurable POSIX
- Extended Regular Expression rules.
- .
- This is a metapackage that depends on the php-guard binary package for the
- default PHP version.
-
-Package: php-guard-common
-Architecture: all
-Depends: ${misc:Depends}
-Description: Common documentation and examples for php-guard
- php-guard is a PHP extension that hooks dangerous functions and eval(),
- logs every call, and can optionally block them according to configurable
- POSIX Extended Regular Expression rules.
- .
- This package contains documentation and example configuration files.
-
-Package: php-guard
-Architecture: any
-Depends: ${shlibs:Depends}, ${misc:Depends}, ${php:Depends}
-Description: PHP security guard extension
+Depends: php@PHP_VER@-common
+Provides: php-guard
+Multi-Arch: same
+Description: PHP security guard extension for PHP @PHP_VER@
  php-guard hooks dangerous functions (exec, system, shell_exec, passthru,
  proc_open, popen, pcntl_exec, putenv, dl, assert) and eval(), logs every
  call, and can optionally block them according to configurable POSIX
