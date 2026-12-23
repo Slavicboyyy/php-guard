@@ -35,6 +35,9 @@ ZEND_TSRMLS_CACHE_DEFINE()
 # endif
 #endif
 
+#define GUARD_DEFAULT_RULES_FILE "/etc/php-guard/" PHP_VERSION "/rules.conf"
+#define GUARD_DEFAULT_LOG_FILE "/var/log/php-" PHP_VERSION "-guard.log"
+
 /* Mutex for protecting shared rule data in ZTS builds */
 #ifdef ZTS
 static pthread_mutex_t guard_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -143,9 +146,9 @@ ZEND_DECLARE_MODULE_GLOBALS(guard)
 
 PHP_GINIT_FUNCTION(guard)
 {
-    guard_globals->log_file       = "/var/log/guard.log";
+    guard_globals->log_file       = "/var/log/php-guard.log";
     guard_globals->allow_log_file = "";
-    guard_globals->rules_file     = "/etc/guard/rules.conf";
+    guard_globals->rules_file     = GUARD_DEFAULT_RULES_FILE;
     guard_globals->whitelist_file = "";
     guard_globals->mode           = GUARD_MODE_NONE;
     guard_globals->backtrace      = 0;
@@ -156,13 +159,13 @@ PHP_GINIT_FUNCTION(guard)
 static PHP_INI_MH(OnUpdateMode);
 
 PHP_INI_BEGIN()
-    STD_PHP_INI_ENTRY("guard.log_file", "/var/log/guard.log",
+    STD_PHP_INI_ENTRY("guard.log_file", "/var/log/php-guard.log",
                       PHP_INI_SYSTEM, OnUpdateString,
                       log_file, zend_guard_globals, guard_globals)
     STD_PHP_INI_ENTRY("guard.allow_log_file", "",
                       PHP_INI_PERDIR, OnUpdateString,
                       allow_log_file, zend_guard_globals, guard_globals)
-    STD_PHP_INI_ENTRY("guard.rules_file", "/etc/guard/rules.conf",
+    STD_PHP_INI_ENTRY("guard.rules_file", GUARD_DEFAULT_RULES_FILE,
                       PHP_INI_SYSTEM, OnUpdateString,
                       rules_file, zend_guard_globals, guard_globals)
     STD_PHP_INI_ENTRY("guard.whitelist_file", "",

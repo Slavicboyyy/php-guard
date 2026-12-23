@@ -1,120 +1,161 @@
 #!/usr/bin/env bash
+#
+# Build a Debian package for php-guard compiled against a specific PHP version.
+#
+# Usage:
+#   tools/package.sh <php-version>
+#
+# Example:
+#   tools/package.sh 8.2
+#
+# Expected inputs (prepared by the workflow or caller):
+#   - modules/guard.so              (built via: phpize && ./configure && make)
+#   - packaging/rules.conf          (default ruleset shipped with the package)
+#
+# Output:
+#   - pkg/php<ver>-guard_<upstream>-<rev>_<arch>.deb
+#
 set -euo pipefail
 
-PHP_VER="$1"
-EXT_NAME="guard"
-SO_FILE="modules/${EXT_NAME}.so"
-INI_FILE="packaging/${EXT_NAME}.ini"   # adjust if you kept debian/guard.ini
+PHP_VER="${1:-}"
+if [ -z "$PHP_VER" ]; then
+    echo "Usage: $0 <php-version>" >&2
+    echo "Example: $0 8.2" >&2
+    exit 1
+fi
 
 # ---------------------------------------------------------------------------
-# Version
+# Version metadata
 # ---------------------------------------------------------------------------
-# Upstream version: prefer explicit VERSION (from release tag), else git describe
-if [ -z "${VERSION:-}" ]; then
-  VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo 0.0.0)"
-fi
-# Strip leading "v" from tags like v1.2.3, and any "-N-g<sha>" suffix
+
+VERSION="${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo 0.0.0)}"
 UPSTREAM="${VERSION#v}"
 UPSTREAM="${UPSTREAM%%-*}"
-if ! [[ "$UPSTREAM" =~ ^[0-9] ]]; then
-  UPSTREAM="0.0.0"
-fi
-
-# Debian packaging revision — bump manually when only packaging changes
 DEB_REV="${DEB_REV:-1}"
+DEB_VERSION="${UPSTREAM}-${DEB_REV}"
 
-# Target Ubuntu release — derives from the runner
-if [ -z "${UBUNTU_RELEASE:-}" ]; then
-  if command -v lsb_release >/dev/null 2>&1; then
-    UBUNTU_RELEASE="$(lsb_release -rs)"
-  elif [ -r /etc/os-release ]; then
-    . /etc/os-release
-    UBUNTU_RELEASE="${VERSION_ID:-unknown}"
-  else
-    UBUNTU_RELEASE="unknown"
-  fi
+# ---------------------------------------------------------------------------
+# Locate build artefacts
+# ---------------------------------------------------------------------------
+
+EXT_SO="modules/guard.so"
+if [ ! -f "$EXT_SO" ]; then
+    echo "error: $EXT_SO not found; build the extension first" >&2
+    echo "       (phpize && ./configure --with-php-config=php-config${PHP_VER} && make)" >&2
+    exit 1
 fi
 
-DEB_VERSION="${UPSTREAM}-${DEB_REV}+ubuntu${UBUNTU_RELEASE}"
+if [ ! -f "packaging/rules.conf" ]; then
+    echo "error: packaging/rules.conf not found" >&2
+    exit 1
+fi
 
-# Architecture — take it from dpkg, not hard-coded
+# PHP ABI extension directory, e.g. /usr/lib/php/20220829 on Debian/Ubuntu.
+EXT_DIR="$(php-config${PHP_VER} --extension-dir 2>/dev/null || true)"
+if [ -z "$EXT_DIR" ]; then
+    echo "error: could not determine extension dir for PHP ${PHP_VER}" >&2
+    echo "       ensure php${PHP_VER}-dev is installed in the build environment" >&2
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Package metadata
+# ---------------------------------------------------------------------------
+
 ARCH="$(dpkg --print-architecture)"
-
-# ---------------------------------------------------------------------------
-# Build
-# ---------------------------------------------------------------------------
-EXT_DIR="$(php-config --extension-dir)"
-EXT_DIR_NAME="$(basename "$EXT_DIR")"
-
-phpize
-./configure --with-php-config="$(command -v php-config)"
-make -j"$(nproc)"
-
-# ---------------------------------------------------------------------------
-# Package tree
-# ---------------------------------------------------------------------------
-PKG_NAME="php${PHP_VER}-${EXT_NAME}"
+PKG_NAME="php${PHP_VER}-guard"
 PKG_DIR="pkg/${PKG_NAME}_${DEB_VERSION}_${ARCH}"
 
+RULES_DIR="/etc/php-guard/${PHP_VER}"
+RULES_FILE="${RULES_DIR}/rules.conf"
+
+MODS_DIR="/etc/php/${PHP_VER}/mods-available"
+MOD_INI="${MODS_DIR}/guard.ini"
+
+# ---------------------------------------------------------------------------
+# Stage package tree
+# ---------------------------------------------------------------------------
+
 rm -rf "$PKG_DIR"
-mkdir -p "$PKG_DIR/usr/lib/php/${EXT_DIR_NAME}"
-mkdir -p "$PKG_DIR/etc/php/${PHP_VER}/mods-available"
 mkdir -p "$PKG_DIR/DEBIAN"
+mkdir -p "$PKG_DIR${EXT_DIR}"
+mkdir -p "$PKG_DIR${MODS_DIR}"
+mkdir -p "$PKG_DIR${RULES_DIR}"
 
-cp "$SO_FILE"  "$PKG_DIR/usr/lib/php/${EXT_DIR_NAME}/${EXT_NAME}.so"
-cp "$INI_FILE" "$PKG_DIR/etc/php/${PHP_VER}/mods-available/${EXT_NAME}.ini"
+# Extension shared object
+install -m 0644 "$EXT_SO" "$PKG_DIR${EXT_DIR}/guard.so"
+
+# Extension ini — lives in mods-available; symlinks into conf.d are created
+# by phpenmod in postinst. Priority is encoded in the symlink name, not here.
+cat > "$PKG_DIR${MOD_INI}" <<EOF
+; configuration for php-guard
+; enabled per-SAPI via phpenmod (postinst) / disabled via phpdismod (prerm)
+extension=guard.so
+EOF
+
+# Default rules file — editable by the administrator, preserved on upgrade.
+install -m 0644 packaging/rules.conf "$PKG_DIR${RULES_FILE}"
 
 # ---------------------------------------------------------------------------
-# DEBIAN/control
+# control
 # ---------------------------------------------------------------------------
+
+INSTALLED_SIZE="$(du -sk "$PKG_DIR" | cut -f1)"
+
 cat > "$PKG_DIR/DEBIAN/control" <<EOF
 Package: ${PKG_NAME}
 Version: ${DEB_VERSION}
-Architecture: ${ARCH}
-Maintainer: Wieslaw Golec <wieslawgolec@crazysales.com.au>
 Section: php
 Priority: optional
-Homepage: https://github.com/wieslawgolec/php-guard
+Architecture: ${ARCH}
+Installed-Size: ${INSTALLED_SIZE}
 Depends: php${PHP_VER}-common
-Provides: php-guard
-Multi-Arch: same
-Description: PHP security guard extension for PHP ${PHP_VER}
- php-guard hooks dangerous functions (exec, system, shell_exec, passthru,
- proc_open, popen, pcntl_exec, putenv, dl, assert) and eval(), logs every
- call, and can optionally block them according to configurable POSIX
- Extended Regular Expression rules.
+Maintainer: Wiesław Golec <wieslawgolec@crazysales.com.au>
+Homepage: https://github.com/wieslawgolec/php-guard
+Description: PHP extension that hooks dangerous functions and eval()
+ php-guard is a PHP extension that intercepts calls to dangerous
+ functions and eval(). It logs or blocks based on the configured
+ mode and rule set.
+ .
+ This package contains the extension built for PHP ${PHP_VER}.
+EOF
+
+cat > "$PKG_DIR/DEBIAN/conffiles" <<EOF
+${MOD_INI}
+${RULES_FILE}
 EOF
 
 # ---------------------------------------------------------------------------
 # Maintainer scripts
 # ---------------------------------------------------------------------------
+
 cat > "$PKG_DIR/DEBIAN/postinst" <<EOF
 #!/bin/sh
 set -e
-if [ "\$1" = "configure" ]; then
-    SAPIS=\$(phpquery -S -v ${PHP_VER} 2>/dev/null || ls /etc/php/${PHP_VER}/ 2>/dev/null | grep -v mods-available)
-    for sapi in \$SAPIS; do
-        phpenmod -v ${PHP_VER} -s "\$sapi" ${EXT_NAME}
-    done
+PHP_VER="${PHP_VER}"
+if command -v phpenmod >/dev/null 2>&1; then
+    phpenmod -v "\$PHP_VER" guard || true
 fi
+exit 0
 EOF
+chmod 0755 "$PKG_DIR/DEBIAN/postinst"
 
 cat > "$PKG_DIR/DEBIAN/prerm" <<EOF
 #!/bin/sh
 set -e
-if [ "\$1" = "remove" ] || [ "\$1" = "upgrade" ]; then
-    SAPIS=\$(phpquery -S -v ${PHP_VER} 2>/dev/null || ls /etc/php/${PHP_VER}/ 2>/dev/null | grep -v mods-available)
-    for sapi in \$SAPIS; do
-        phpdismod -v ${PHP_VER} -s "\$sapi" ${EXT_NAME}
-    done
+PHP_VER="${PHP_VER}"
+if command -v phpdismod >/dev/null 2>&1; then
+    phpdismod -v "\$PHP_VER" guard || true
 fi
+exit 0
 EOF
-
-chmod 0755 "$PKG_DIR/DEBIAN/postinst" "$PKG_DIR/DEBIAN/prerm"
+chmod 0755 "$PKG_DIR/DEBIAN/prerm"
 
 # ---------------------------------------------------------------------------
-# Build .deb with the correct file name
+# Build .deb
 # ---------------------------------------------------------------------------
+
 DEB_FILE="pkg/${PKG_NAME}_${DEB_VERSION}_${ARCH}.deb"
 dpkg-deb --build --root-owner-group "$PKG_DIR" "$DEB_FILE"
+
 echo "Built: $DEB_FILE"
