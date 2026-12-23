@@ -101,51 +101,51 @@ jobs:
             runner: ubuntu-latest
             php: '7.0'
             container: 'ubuntu:26.04'
-           - ubuntu: resolute
+          - ubuntu: resolute
             runner: ubuntu-latest
             php: '7.1'
             container: 'ubuntu:26.04'
-           - ubuntu: resolute
+          - ubuntu: resolute
             runner: ubuntu-latest
             php: '7.2'
             container: 'ubuntu:26.04'
-           - ubuntu: resolute
+          - ubuntu: resolute
             runner: ubuntu-latest
             php: '7.3'
             container: 'ubuntu:26.04'
-           - ubuntu: resolute
+          - ubuntu: resolute
             runner: ubuntu-latest
             php: '7.4'
             container: 'ubuntu:26.04'
-           - ubuntu: resolute
+          - ubuntu: resolute
             runner: ubuntu-latest
             php: '8.0'
             container: 'ubuntu:26.04'
-           - ubuntu: resolute
+          - ubuntu: resolute
             runner: ubuntu-latest
             php: '8.1'
             container: 'ubuntu:26.04'
-           - ubuntu: resolute
+          - ubuntu: resolute
             runner: ubuntu-latest
             php: '8.2'
             container: 'ubuntu:26.04'
-           - ubuntu: resolute
+          - ubuntu: resolute
             runner: ubuntu-latest
             php: '8.3'
             container: 'ubuntu:26.04'
-           - ubuntu: resolute
+          - ubuntu: resolute
             runner: ubuntu-latest
             php: '8.4'
             container: 'ubuntu:26.04'
-           - ubuntu: resolute
+          - ubuntu: resolute
             runner: ubuntu-latest
             php: '8.5'
             container: 'ubuntu:26.04'
-           - ubuntu: resolute
+          - ubuntu: resolute
             runner: ubuntu-latest
             php: '8.6'
             container: 'ubuntu:26.04'
-           - ubuntu: resolute
+          - ubuntu: resolute
             runner: ubuntu-latest
             php: '8.7'
             container: 'ubuntu:26.04'       
