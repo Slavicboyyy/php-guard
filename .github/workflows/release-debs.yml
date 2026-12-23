@@ -95,7 +95,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" all-debs/*.deb --clobber
+        run: gh release upload "$TAG" all-debs/*.deb --clobber --repo "${{ github.repository }}"
 
       - name: Notify APT repository
         if: github.event_name == 'release'
