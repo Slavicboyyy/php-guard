@@ -64,6 +64,7 @@ jobs:
       - name: Build and package .deb
         env:
           VERSION: ${{ github.event.release.tag_name }}
+          UBUNTU_RELEASE: ${{ matrix.os == 'ubuntu-22.04' && '22.04' || matrix.os == 'ubuntu-24.04' && '24.04' || matrix.os == 'ubuntu-26.04' && '26.04' || '' }}
         run: |
           make clean
           bash tools/package.sh ${{ matrix.php }}

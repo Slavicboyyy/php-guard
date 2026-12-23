@@ -4,40 +4,90 @@ set -euo pipefail
 PHP_VER="$1"
 EXT_NAME="guard"
 SO_FILE="modules/${EXT_NAME}.so"
-INI_FILE="debian/${EXT_NAME}.ini"
-PKG_DIR="pkg/${EXT_NAME}-php${PHP_VER}"
+INI_FILE="packaging/${EXT_NAME}.ini"   # adjust if you kept debian/guard.ini
 
-# 1. Determine the extension directory for this PHP version
+# ---------------------------------------------------------------------------
+# Version
+# ---------------------------------------------------------------------------
+# Upstream version: prefer explicit VERSION (from release tag), else git describe
+if [ -z "${VERSION:-}" ]; then
+  VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo 0.0.0)"
+fi
+# Strip leading "v" from tags like v1.2.3, and any "-N-g<sha>" suffix
+UPSTREAM="${VERSION#v}"
+UPSTREAM="${UPSTREAM%%-*}"
+if ! [[ "$UPSTREAM" =~ ^[0-9] ]]; then
+  UPSTREAM="0.0.0"
+fi
+
+# Debian packaging revision — bump manually when only packaging changes
+DEB_REV="${DEB_REV:-1}"
+
+# Target Ubuntu release — derives from the runner
+if [ -z "${UBUNTU_RELEASE:-}" ]; then
+  if command -v lsb_release >/dev/null 2>&1; then
+    UBUNTU_RELEASE="$(lsb_release -rs)"
+  elif [ -r /etc/os-release ]; then
+    . /etc/os-release
+    UBUNTU_RELEASE="${VERSION_ID:-unknown}"
+  else
+    UBUNTU_RELEASE="unknown"
+  fi
+fi
+
+DEB_VERSION="${UPSTREAM}-${DEB_REV}+ubuntu${UBUNTU_RELEASE}"
+
+# Architecture — take it from dpkg, not hard-coded
+ARCH="$(dpkg --print-architecture)"
+
+# ---------------------------------------------------------------------------
+# Build
+# ---------------------------------------------------------------------------
 EXT_DIR="$(php-config --extension-dir)"
 EXT_DIR_NAME="$(basename "$EXT_DIR")"
 
-# 2. Build the extension
 phpize
 ./configure --with-php-config="$(command -v php-config)"
 make -j"$(nproc)"
 
-# 3. Assemble the package tree
+# ---------------------------------------------------------------------------
+# Package tree
+# ---------------------------------------------------------------------------
+PKG_NAME="php${PHP_VER}-${EXT_NAME}"
+PKG_DIR="pkg/${PKG_NAME}_${DEB_VERSION}_${ARCH}"
+
 rm -rf "$PKG_DIR"
 mkdir -p "$PKG_DIR/usr/lib/php/${EXT_DIR_NAME}"
 mkdir -p "$PKG_DIR/etc/php/${PHP_VER}/mods-available"
 mkdir -p "$PKG_DIR/DEBIAN"
 
-cp "$SO_FILE" "$PKG_DIR/usr/lib/php/${EXT_DIR_NAME}/${EXT_NAME}.so"
+cp "$SO_FILE"  "$PKG_DIR/usr/lib/php/${EXT_DIR_NAME}/${EXT_NAME}.so"
 cp "$INI_FILE" "$PKG_DIR/etc/php/${PHP_VER}/mods-available/${EXT_NAME}.ini"
 
-# 4. Generate a complete control file
+# ---------------------------------------------------------------------------
+# DEBIAN/control
+# ---------------------------------------------------------------------------
 cat > "$PKG_DIR/DEBIAN/control" <<EOF
-Package: php${PHP_VER}-${EXT_NAME}
-Version: ${VERSION:-0.0.0}
-Architecture: amd64
+Package: ${PKG_NAME}
+Version: ${DEB_VERSION}
+Architecture: ${ARCH}
 Maintainer: Wieslaw Golec <wieslawgolec@crazysales.com.au>
+Section: php
+Priority: optional
+Homepage: https://github.com/wieslawgolec/php-guard
 Depends: php${PHP_VER}-common
+Provides: php-guard
+Multi-Arch: same
 Description: PHP security guard extension for PHP ${PHP_VER}
- php-guard hooks dangerous functions and eval(), logs every call,
- and can optionally block them according to configurable rules.
+ php-guard hooks dangerous functions (exec, system, shell_exec, passthru,
+ proc_open, popen, pcntl_exec, putenv, dl, assert) and eval(), logs every
+ call, and can optionally block them according to configurable POSIX
+ Extended Regular Expression rules.
 EOF
 
-# 5. Generate maintainer scripts with the correct PHP version substituted
+# ---------------------------------------------------------------------------
+# Maintainer scripts
+# ---------------------------------------------------------------------------
 cat > "$PKG_DIR/DEBIAN/postinst" <<EOF
 #!/bin/sh
 set -e
@@ -60,7 +110,11 @@ if [ "\$1" = "remove" ] || [ "\$1" = "upgrade" ]; then
 fi
 EOF
 
-chmod +x "$PKG_DIR/DEBIAN/postinst" "$PKG_DIR/DEBIAN/prerm"
+chmod 0755 "$PKG_DIR/DEBIAN/postinst" "$PKG_DIR/DEBIAN/prerm"
 
-# 6. Build the .deb
-dpkg-deb --build --root-owner-group "$PKG_DIR"
+# ---------------------------------------------------------------------------
+# Build .deb with the correct file name
+# ---------------------------------------------------------------------------
+DEB_FILE="pkg/${PKG_NAME}_${DEB_VERSION}_${ARCH}.deb"
+dpkg-deb --build --root-owner-group "$PKG_DIR" "$DEB_FILE"
+echo "Built: $DEB_FILE"
