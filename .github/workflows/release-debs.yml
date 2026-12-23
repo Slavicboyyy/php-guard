@@ -17,7 +17,7 @@ jobs:
         os:
           - ubuntu-22.04
           - ubuntu-24.04
-          - ubuntu-26.04 
+          - ubuntu-26.04
         php:
           - '7.0'
           - '7.1'
@@ -50,6 +50,15 @@ jobs:
           php-version: ${{ matrix.php }}
           extensions: none
           tools: phpize
+
+      - name: Ensure php-common tools are present
+        run: |
+          # phpquery (from php-common) is used by the maintainer scripts.
+          # setup-php normally installs it, but we verify it here.
+          if ! command -v phpquery >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y php${{ matrix.php }}-common
+          fi
 
       - name: Build and package .deb
         env:
