@@ -2,7 +2,8 @@
 # build.sh — builds phpguard for all detected PHP versions or a selected one
 set -euo pipefail
 
-SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
+SRC_DIR="$(dirname -- "$SCRIPT_PATH")"
 BUILD_ROOT="${SRC_DIR}/build"
 
 detect_versions() {
