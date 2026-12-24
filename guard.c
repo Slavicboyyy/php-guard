@@ -464,19 +464,40 @@ static zend_long guard_resolve_group(const char *spec)
     return (zend_long)gr->gr_gid;
 }
 
-/* PHP 7.4 added zend_stream_init_filename(); on 7.0-7.3 the
- * zend_file_handle fields must be populated manually. */
-static void guard_stream_init_filename(zend_file_handle *fh, const char *filename)
+/* Read a policy file into memory and parse it with zend_parse_ini_string() */
+static int guard_parse_ini_file_safe(const char *filename,
+                                     zend_ini_parser_cb_t cb,
+                                     void *arg)
 {
-#if PHP_VERSION_ID >= 70400
-    zend_stream_init_filename(fh, filename);
-#else
-    memset(fh, 0, sizeof(*fh));
-    fh->type = ZEND_HANDLE_FILENAME;
-    fh->filename = (char *)filename;
-    fh->free_filename = 0;
-    fh->opened_path = NULL;
-#endif
+    FILE *fp = fopen(filename, "rb");
+    if (!fp) {
+        return FAILURE;
+    }
+
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return FAILURE;
+    }
+    long fsize = ftell(fp);
+    if (fsize < 0 || fsize > 1024 * 1024) {   /* 1 MiB policy-file limit */
+        fclose(fp);
+        return FAILURE;
+    }
+    rewind(fp);
+
+    char *buf = malloc((size_t)fsize + 1);
+    if (!buf) {
+        fclose(fp);
+        return FAILURE;
+    }
+
+    size_t n = fread(buf, 1, (size_t)fsize, fp);
+    fclose(fp);
+    buf[n] = '\0';
+
+    int ret = zend_parse_ini_string(buf, 0, ZEND_INI_SCANNER_RAW, cb, arg);
+    free(buf);
+    return ret;
 }
 
 static void guard_load_dir_policies(const char *dir)
@@ -591,10 +612,7 @@ static void guard_load_dir_policies(const char *dir)
         }
 
         guard_ini_ctx ctx = {0};
-        zend_file_handle fh;
-        guard_stream_init_filename(&fh, full);
-        if (zend_parse_ini_file(&fh, 0, ZEND_INI_SCANNER_RAW,
-                                guard_ini_cb, &ctx) != SUCCESS) {
+        if (guard_parse_ini_file_safe(full, guard_ini_cb, &ctx) != SUCCESS) {
             php_error_docref(NULL, E_WARNING,
                 "guard: failed to parse policy file '%s'", full);
             free(ctx.path);
