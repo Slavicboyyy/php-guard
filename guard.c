@@ -681,6 +681,41 @@ static int guard_open_secure_at(int dirfd, const char *name,
     return 0;
 }
 
+static int guard_open_policy_dir(const char *dir)
+{
+    int flags = O_RDONLY | O_CLOEXEC;
+#ifdef O_DIRECTORY
+    flags |= O_DIRECTORY;
+#endif
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#else
+    php_error_docref(NULL, E_WARNING,
+        "guard: O_NOFOLLOW unavailable; refusing policy directory '%s'", dir);
+    return -1;
+#endif
+
+    int fd = open(dir, flags);
+    if (fd < 0) {
+        if (errno != ENOENT) {
+            php_error_docref(NULL, E_WARNING,
+                "guard: cannot open policy directory '%s': %s",
+                dir, strerror(errno));
+        }
+        return -1;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        php_error_docref(NULL, E_WARNING,
+            "guard: policy path '%s' is not a directory", dir);
+        close(fd);
+        return -1;
+    }
+
+    return fd;
+}
+
 static void guard_load_dir_policies(const char *dir)
 {
     if (!dir || !*dir) {
@@ -865,7 +900,7 @@ static void guard_load_dir_policies(const char *dir)
     }
 
     close(dirfd2);
-    
+
     for (size_t i = 0; i < file_cnt; i++) {
         zend_string_release(files[i]);
     }
