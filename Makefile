@@ -1,5 +1,5 @@
-# Makefile — builds phpguard for all detected PHP versions and provides
-# install / uninstall / enable / disable / test targets.
+# Makefile — builds guard.so (php-guard) for all detected PHP versions and
+# provides install / uninstall / enable / disable / test targets.
 #
 # Supported PHP versions are those for which a matching phpizeX.Y binary
 # is found (e.g. /usr/bin/phpize8.7).  For each version the extension
@@ -10,33 +10,27 @@ PHP_VERSIONS := $(shell ls /usr/bin/phpize[0-9]* 2>/dev/null \
                    | sed 's|.*/phpize||' | sort -V)
 
 EXT_NAME     := php-guard
+MODULE       := guard.so
 MODS_AVAIL   := /etc/php/$(1)/mods-available
 CONF_D       := /etc/php/$(1)/$(2)/conf.d
 EXT_DIR      := $(shell php-config$(1) --extension-dir 2>/dev/null)
 
-.PHONY: all clean install uninstall enable disable test \
-        $(addprefix build-,$(PHP_VERSIONS)) \
-        $(addprefix install-,$(PHP_VERSIONS)) \
-        $(addprefix uninstall-,$(PHP_VERSIONS)) \
-        $(addprefix enable-,$(PHP_VERSIONS)) \
-        $(addprefix disable-,$(PHP_VERSIONS))
+# Keep build-* out of .PHONY so GNU Make matches the build-% pattern rule.
+.PHONY: all clean install uninstall enable disable test FORCE
 
 # ----------------------------------------------------------------------
 # Build
 # ----------------------------------------------------------------------
 all: $(addprefix build-,$(PHP_VERSIONS))
-
-build-%:
-	@if [ ! -x /usr/bin/phpize$* ]; then \
-		echo "SKIP: phpize$* not found"; exit 0; \
+	@if [ -z "$(PHP_VERSIONS)" ]; then \
+		echo "ERROR: no PHP versions detected (expected /usr/bin/phpizeX.Y)"; \
+		exit 1; \
 	fi
-	@echo "=== Building PHP $* ==="
-	@rm -rf build/php$*
-	@mkdir -p build/php$*
-	@cp phpguard.c config.m4 build/php$*/
-	cd build/php$* && phpize$* && \
-	./configure --with-php-config=php-config$* --enable-guard && \
-	$(MAKE) -j$$(nproc)
+
+FORCE:
+
+build-%: FORCE
+	bash ./build.sh "$*"
 
 clean:
 	rm -rf build
@@ -46,18 +40,19 @@ clean:
 # ----------------------------------------------------------------------
 install: $(addprefix install-,$(PHP_VERSIONS))
 
-install-%: build-%
+install-%: build-% FORCE
 	@echo "=== Installing php-guard for PHP $* ==="
-	@extdir=$$(php-config$* --extension-dir 2>/dev/null); \
+	@set -e; \
+	extdir=$$(php-config$* --extension-dir 2>/dev/null || true); \
 	if [ -z "$$extdir" ]; then \
 		echo "ERROR: cannot determine extension directory for PHP $*"; \
 		exit 1; \
 	fi; \
-	cp build/php$*/modules/$(EXT_NAME).so "$$extdir/"; \
-	echo "Copied $(EXT_NAME).so to $$extdir"; \
+	cp build/php$*/modules/$(MODULE) "$$extdir/"; \
+	echo "Copied $(MODULE) to $$extdir"; \
 	mods=$$(printf '%s' "/etc/php/$*/mods-available"); \
 	if [ -d "$$mods" ]; then \
-		printf 'extension=%s.so\n' "$(EXT_NAME)" > "$$mods/$(EXT_NAME).ini"; \
+		printf 'extension=%s\n' "$(MODULE)" > "$$mods/$(EXT_NAME).ini"; \
 		echo "Created $$mods/$(EXT_NAME).ini"; \
 	fi; \
 	for sapi in cli fpm cgi apache2; do \
@@ -68,7 +63,7 @@ install-%: build-%
 				       "$$confd/20-$(EXT_NAME).ini"; \
 				echo "Enabled for SAPI: $$sapi ($$confd)"; \
 			else \
-				printf 'extension=%s.so\n' "$(EXT_NAME)" \
+				printf 'extension=%s\n' "$(MODULE)" \
 				       > "$$confd/20-$(EXT_NAME).ini"; \
 				echo "Created ini for SAPI: $$sapi ($$confd)"; \
 			fi; \
@@ -78,12 +73,13 @@ install-%: build-%
 
 uninstall: $(addprefix uninstall-,$(PHP_VERSIONS))
 
-uninstall-%: disable-%
+uninstall-%: disable-% FORCE
 	@echo "=== Uninstalling php-guard for PHP $* ==="
-	@extdir=$$(php-config$* --extension-dir 2>/dev/null); \
-	if [ -n "$$extdir" ] && [ -f "$$extdir/$(EXT_NAME).so" ]; then \
-		rm -f "$$extdir/$(EXT_NAME).so"; \
-		echo "Removed $(EXT_NAME).so from $$extdir"; \
+	@set -e; \
+	extdir=$$(php-config$* --extension-dir 2>/dev/null || true); \
+	if [ -n "$$extdir" ] && [ -f "$$extdir/$(MODULE)" ]; then \
+		rm -f "$$extdir/$(MODULE)"; \
+		echo "Removed $(MODULE) from $$extdir"; \
 	fi; \
 	mods="/etc/php/$*/mods-available"; \
 	if [ -f "$$mods/$(EXT_NAME).ini" ]; then \
@@ -96,11 +92,12 @@ uninstall-%: disable-%
 # ----------------------------------------------------------------------
 enable: $(addprefix enable-,$(PHP_VERSIONS))
 
-enable-%:
+enable-%: FORCE
 	@echo "=== Enabling php-guard for PHP $* ==="
-	@mods="/etc/php/$*/mods-available"; \
+	@set -e; \
+	mods="/etc/php/$*/mods-available"; \
 	if [ ! -f "$$mods/$(EXT_NAME).ini" ]; then \
-		printf 'extension=%s.so\n' "$(EXT_NAME)" \
+		printf 'extension=%s\n' "$(MODULE)" \
 		       > "$$mods/$(EXT_NAME).ini"; \
 		echo "Created $$mods/$(EXT_NAME).ini"; \
 	fi; \
@@ -115,9 +112,10 @@ enable-%:
 
 disable: $(addprefix disable-,$(PHP_VERSIONS))
 
-disable-%:
+disable-%: FORCE
 	@echo "=== Disabling php-guard for PHP $* ==="
-	@for sapi in cli fpm cgi apache2; do \
+	@set -e; \
+	for sapi in cli fpm cgi apache2; do \
 		link="/etc/php/$*/$$sapi/conf.d/20-$(EXT_NAME).ini"; \
 		if [ -L "$$link" ]; then \
 			rm -f "$$link"; \
@@ -135,7 +133,7 @@ test: all
 		for t in tests/test_*.php; do \
 			if [ -f "$$t" ]; then \
 				echo "Running $$t"; \
-				$$php -d extension=build/php$$v/modules/$(EXT_NAME).so "$$t" || exit 1; \
+				$$php -d extension=build/php$$v/modules/$(MODULE) "$$t" || exit 1; \
 			fi; \
 		done; \
 	done
