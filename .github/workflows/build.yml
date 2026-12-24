@@ -148,6 +148,7 @@ jobs:
           
           # ---- Policy directory (drop-in, owner/group checks) ----
           run_with_gdb "Policy directory" \
+            env GUARD_TEST_CHILD_GDB=1 \
             php $EXT -d guard.mode=log \
             -d guard.log_file=/tmp/php-guard-policy.log \
             -d guard.rules_file= \

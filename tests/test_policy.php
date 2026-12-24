@@ -33,7 +33,14 @@ function guard_is_under_gdb() {
     if ($exe === false) {
         return false;
     }
-    return stripos(basename($exe), 'gdb') === 0;
+    $base = basename($exe);
+    /* Multi-arch distros name the binary "x86_64-linux-gnu-gdb" etc. Match
+    * "gdb" anywhere in the basename, but not "gdbserver" (different tool,
+    * no backtrace semantics). */
+    if (stripos($base, 'gdbserver') !== false) {
+        return false;
+    }
+    return stripos($base, 'gdb') !== false;
 }
 
 $child_gdb = (getenv('GUARD_TEST_CHILD_GDB') === '1') || guard_is_under_gdb();
@@ -247,7 +254,7 @@ foreach ($cases as $case) {
         . ' ' . implode(' ', $quoted) . ' 2>&1';
 
     echo "test_policy: case '{$case['name']}' (owner=$owner group=$group mode=" .
-        sprintf('%04o', $case['chmod'])."})\n";
+        sprintf('%04o', $case['chmod']).")\n";
 
     $output = array();
     $rc = 0;
