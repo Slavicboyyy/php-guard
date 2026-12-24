@@ -247,6 +247,15 @@ PHP_INI_BEGIN()
                       max_log_size, zend_guard_globals, guard_globals)
 PHP_INI_END()
 
+static zend_string *get_server_var(const char *key)
+{
+    zval *server = &PG(http_globals)[TRACK_VARS_SERVER];
+    if (Z_TYPE_P(server) != IS_ARRAY) return NULL;
+    zval *val = zend_hash_str_find(Z_ARRVAL_P(server), key, strlen(key));
+    if (!val || Z_TYPE_P(val) != IS_STRING) return NULL;
+    return Z_STR_P(val);
+}
+
 static zend_string *guard_escape_server_var(const char *key)
 {
     zend_string *v = get_server_var(key);
@@ -1008,15 +1017,6 @@ static void guard_format_backtrace(smart_str *out)
         i++;
     } ZEND_HASH_FOREACH_END();
     zval_ptr_dtor(&bt);
-}
-
-static zend_string *get_server_var(const char *key)
-{
-    zval *server = &PG(http_globals)[TRACK_VARS_SERVER];
-    if (Z_TYPE_P(server) != IS_ARRAY) return NULL;
-    zval *val = zend_hash_str_find(Z_ARRVAL_P(server), key, strlen(key));
-    if (!val || Z_TYPE_P(val) != IS_STRING) return NULL;
-    return Z_STR_P(val);
 }
 
 static void ensure_server_loaded(void)
