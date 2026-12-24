@@ -1,6 +1,6 @@
 # php-guard — Moduł ochronny PHP
 
-**Wersja 1.1.2**  
+**Wersja 0.0.1-alpha** (pierwsze wydanie)  
 **Autor:** Wieslaw Golec (wieslawgolec@crazysales.com.au)  
 **Repozytorium:** https://github.com/wieslawgolec/php-guard  
 **Repozytorium APT:** https://github.com/wieslawgolec/php-guard-apt  
@@ -19,13 +19,14 @@ Wspiera PHP 7.0–8.7 (włącznie z bieżącym git master).
    - [Repozytorium APT (zalecane)](#repozytorium-apt-zalecane)
    - [Budowanie ze źródeł](#budowanie-ze-źródeł)
 5. [Konfiguracja](#konfiguracja)
-6. [Format reguł i whitelisty](#format-reguł-i-whitelisty)
-7. [Format logu](#format-logu)
-8. [Notifier WeCom](#notifier-wecom)
-9. [Wydajność](#wydajność)
-10. [Uwagi dotyczące bezpieczeństwa](#uwagi-dotyczące-bezpieczeństwa)
-11. [Znane ograniczenia](#znane-ograniczenia)
-12. [Notatki projektowe](#notatki-projektowe)
+6. [Polityki katalogów](#polityki-katalogów)
+7. [Format reguł i whitelisty](#format-reguł-i-whitelisty)
+8. [Format logu](#format-logu)
+9. [Notifier WeCom](#notifier-wecom)
+10. [Wydajność](#wydajność)
+11. [Uwagi dotyczące bezpieczeństwa](#uwagi-dotyczące-bezpieczeństwa)
+12. [Znane ograniczenia](#znane-ograniczenia)
+13. [Notatki projektowe](#notatki-projektowe)
 
 ## Przegląd
 
@@ -45,6 +46,8 @@ Każde wywołanie jest logowane. W zależności od trybu moduł może:
 
 Nazwa modułu to `guard`. Plik `.so` jest instalowany jako `guard.so`. Dyrektywy INI mają prefiks `guard.`. Funkcja użytkownika to `guard_reload()`.
 
+**Ważne:** Nadpisywanie per katalog nie odbywa się już przez `.user.ini`. Zamiast tego używany jest bezpieczny system polityk katalogów (zobacz [Polityki katalogów](#polityki-katalogów)).
+
 ## Wspierane wersje PHP
 
 | Zakres wersji     | Sygnatura `zend_compile_string`                          | Uwagi                                      |
@@ -58,8 +61,10 @@ Rozszerzenie jest regularnie testowane na PHP 8.6 (GA) oraz 8.7 z git master.
 ## Funkcjonalności
 
 - Hookowanie wymienionych niebezpiecznych funkcji i `eval()`.
-- Trzy główne tryby plus stan `none`/`disabled`.
-- Nadpisywanie trybu per katalog przez `.user.ini` (`PHP_INI_PERDIR` dla `guard.mode` i `guard.allow_log_file`).
+- Tryby: `log`, `block_all`, `block_pattern` oraz `none`/`disabled`.
+- Bezpieczny system polityk katalogów (`guard.policy_dir`) do nadpisywania trybu i pliku allow-log dla prefiksów ścieżek.
+- Pliki polityk są walidowane pod kątem właściciela, grupy i uprawnień (odrzucane są pliki world-writable, z niewłaściwym właścicielem/grupą lub wewnątrz DOCUMENT_ROOT).
+- Konfigurowalne zachowanie gdy `block_pattern` nie ma używalnych reguł (`guard.empty_rules_action`: allow / block / log).
 - Opcjonalny osobny plik logów ALLOW.
 - Opcjonalny ograniczony backtrace (5 klatek, bez argumentów) przy zdarzeniach BLOCK.
 - Automatyczne przeładowanie reguł przy zmianie mtime pliku (sprawdzane w RINIT).
@@ -67,11 +72,10 @@ Rozszerzenie jest regularnie testowane na PHP 8.6 (GA) oraz 8.7 z git master.
 - Szybka ścieżka dla małych zbiorów reguł; indeks haszowy od 200 reguł.
 - Bezpieczny dostęp do reguł w buildach ZTS (chroniony muteksem).
 - Dodatkowy muteks procesowy do serializacji zapisów logów.
-- Stabilne pobieranie argumentów.
-- Ostrzeżenie przy nieudanej kompilacji regexu (reguła jest ignorowana).
+- Stabilne pobieranie argumentów i rozszerzone escape’owanie (w tym null bytes).
+- Ostrzeżenie przy nieudanej kompilacji regexu.
 - Opcjonalny notifier WeCom z deduplikacją, batchowaniem i obsługą rate-limitu.
-- Domyślna ścieżka reguł zawiera wersję PHP: `/etc/php-guard/<PHP_VERSION>/rules.conf`.
-- Domyślny log: `/var/log/php-guard.log`.
+- Wersjonowane domyślne ścieżki: `/etc/php-guard/<major.minor>/...` oraz `/var/log/php-<major.minor>-guard.log`.
 
 ## Instalacja
 
@@ -84,7 +88,7 @@ Oficjalne paczki Debian są publikowane w podpisanym repozytorium APT hostowanym
 - **Nazwa paczki:** `phpX.Y-guard` (np. `php8.6-guard`) — zapewnia wirtualną paczkę `php-guard`
 - **Wspierane wydania Ubuntu:** 22.04 (`jammy`), 24.04 (`noble`), 26.04 (`resolute`)
 
-Paczki są generowane przez `tools/package.sh` (jedna paczka binarna na wersję PHP). Nie ma paczki `php-guard-common` ani metapaczki — każda paczka jest samodzielna.
+Paczki są generowane przez `tools/package.sh` (jedna paczka binarna na wersję PHP). Nie ma paczki `php-guard-common`.
 
 #### Szybka instalacja (one-liner)
 
@@ -107,37 +111,7 @@ echo "deb [signed-by=${KEYRING} arch=${ARCH}] ${REPO_URL} ${SUITE} main" > "${LI
 
 apt-get update
 '
-# Zainstaluj paczkę pasującą do Twojej wersji PHP (przykład dla 8.6)
 sudo apt-get install php8.6-guard
-# lub, jeśli wirtualna php-guard rozwiąże się poprawnie:
-# sudo apt-get install php-guard
-```
-
-#### Instalacja ręczna
-
-```bash
-sudo mkdir -p /usr/share/keyrings
-curl -fsSL https://wieslawgolec.github.io/php-guard-apt/KEY.gpg \
-  | sudo gpg --dearmor -o /usr/share/keyrings/php-guard.gpg
-sudo chmod 0644 /usr/share/keyrings/php-guard.gpg
-
-echo "deb [signed-by=/usr/share/keyrings/php-guard.gpg arch=$(dpkg --print-architecture)] https://wieslawgolec.github.io/php-guard-apt noble main" \
-  | sudo tee /etc/apt/sources.list.d/php-guard.list > /dev/null
-
-sudo apt-get update
-sudo apt-get install php8.6-guard   # dostosuj wersję
-```
-
-Aby sprawdzić nazwę kodową:
-
-```bash
-. /etc/os-release && echo "$VERSION_CODENAME"
-```
-
-Weryfikacja:
-
-```bash
-apt-cache policy php8.6-guard
 ```
 
 **Co instaluje paczka** (z `tools/package.sh`):
@@ -148,26 +122,15 @@ apt-cache policy php8.6-guard
 - postinst włącza moduł dla wszystkich SAPI przez `phpenmod`
 - prerm wyłącza go przez `phpdismod`
 
-Po instalacji zrestartuj PHP-FPM lub serwer WWW.
-
-### Budowanie ze źródeł
-
-Wymagania:
-
-- `phpize` + `php-config` + nagłówki dla każdej wersji PHP
-- Zakres: 7.0 – 8.7
-
-Na Ubuntu:
+Po instalacji zrestartuj PHP-FPM. Utwórz katalog polityk jeśli planujesz go używać:
 
 ```bash
-sudo apt install php-dev
-sudo add-apt-repository ppa:ondrej/php
-sudo apt install php8.1-dev php8.3-dev php8.5-dev php8.6-dev
-sudo add-apt-repository ppa:shivammathur/php
-sudo apt install php8.7-dev
+sudo mkdir -p /etc/php-guard/8.6/policy.d
+sudo chown root:root /etc/php-guard/8.6/policy.d
+sudo chmod 0755 /etc/php-guard/8.6/policy.d
 ```
 
-#### Szybka ścieżka — jedna wersja
+### Budowanie ze źródeł
 
 ```bash
 phpize
@@ -176,60 +139,70 @@ make -j"$(nproc)"
 sudo make install
 ```
 
-#### Budowanie wielowersyjne
-
-```bash
-chmod +x build.sh
-./build.sh
-./build.sh 8.1 8.6
-```
-
-```bash
-sudo cp build/php8.6/modules/guard.so "$(php-config8.6 --extension-dir)/"
-echo "extension=guard.so" | sudo tee /etc/php/8.6/mods-available/guard.ini
-sudo phpenmod -v 8.6 guard
-```
-
-Można też użyć celów z `Makefile`.
+Lub wielowersyjnie przez `build.sh`.
 
 ## Konfiguracja
 
-### php.ini (system)
+Wszystkie główne ustawienia są `PHP_INI_SYSTEM`.
 
 ```ini
 extension=guard.so
 
-guard.log_file=/var/log/php-guard.log
+guard.log_file=/var/log/php-8.6-guard.log
 guard.rules_file=/etc/php-guard/8.6/rules.conf
 guard.whitelist_file=
 guard.allow_log_file=
 guard.mode=log
 guard.backtrace=0
+guard.empty_rules_action=allow
+guard.policy_dir=/etc/php-guard/8.6/policy.d
+guard.policy_owner=root
+guard.policy_group=root
 ```
 
-`guard.mode` i `guard.allow_log_file` są `PHP_INI_PERDIR`. Pozostałe ustawienia są `PHP_INI_SYSTEM`.
+`guard.empty_rules_action` kontroluje zachowanie w trybie `block_pattern` gdy nie ma używalnych reguł: `allow` (domyślnie), `block` lub `log`.
 
-### Przykłady .user.ini
+## Polityki katalogów
+
+Nadpisywanie per prefiks ścieżki odbywa się przez pliki drop-in w `guard.policy_dir` (domyślnie `/etc/php-guard/<major.minor>/policy.d`).
+
+Każdy plik `*.conf` ma format INI:
 
 ```ini
-; /var/www/html/upload/.user.ini
-guard.mode=block_all
-
-; /var/www/html/app/.user.ini
-guard.mode=block_pattern
-guard.allow_log_file=/var/log/php-guard-allow-app.log
+path = /var/www/html/upload
+guard.mode = block_all
+guard.allow_log_file = /var/log/php-guard-upload-allow.log
 ```
+
+- `path` musi być ścieżką absolutną (kanonizowaną przez `realpath`).
+- Dopasowanie: najdłuższy prefiks.
+- Akceptowane są tylko pliki należące do `guard.policy_owner` / `guard.policy_group` (domyślnie root).
+- Pliki world-writable są odrzucane.
+- Pliki polityk ani katalog polityk nie mogą znajdować się wewnątrz `DOCUMENT_ROOT`.
+
+Przykład:
+
+```bash
+sudo tee /etc/php-guard/8.6/policy.d/10-upload.conf <<EOF
+path = /var/www/html/upload
+guard.mode = block_all
+EOF
+sudo chown root:root /etc/php-guard/8.6/policy.d/10-upload.conf
+sudo chmod 0640 /etc/php-guard/8.6/policy.d/10-upload.conf
+```
+
+Polityki są ładowane przy MINIT. Po zmianach zrestartuj PHP-FPM.
 
 ## Format reguł i whitelisty
 
 Oba pliki używają tego samego formatu: jedna reguła na linię, `funkcja<TAB|spacja>wzorzec`.
 
 - Puste linie i linie zaczynające się od `#` są ignorowane.
-- Wzorzec `*` lub pusty wzorzec dopasowuje wszystko (wildcard).
-- Wzorce to POSIX Extended Regular Expressions (`REG_EXTENDED | REG_NOSUB`).
-- Jeśli `regcomp` się nie powiedzie, reguła jest ignorowana i emitowane jest ostrzeżenie.
+- Wzorzec `*` lub pusty wzorzec dopasowuje wszystko.
+- Wzorce to POSIX Extended Regular Expressions.
+- Nieudany `regcomp` powoduje zignorowanie reguły i ostrzeżenie.
 
-Przykład `rules.conf`:
+Przykład:
 
 ```
 exec        (.*)(;|\||&&|\$\(|`)(.*)
@@ -238,12 +211,12 @@ eval        (base64_decode|eval|system|exec|passthru)
 shell_exec  .*
 ```
 
-Wpisy na whiteliście mają pierwszeństwo przed blacklistą.
+Wpisy na whiteliście mają pierwszeństwo.
 
 ## Format logu
 
 ```
-[2026-12-23 16:00:00] | 12345 | 12345-1703250000123456 | 192.168.1.100 | example.com | /index.php | GET | Mozilla/5.0 | exec | ls \| grep foo | /var/www/app.php:42 | BLOCK	(.*)(;|\||&&|\$\(|`)(.*)	@index.php:12 >> handle@/var/www/app.php:38 >> exec@/var/www/app.php:42
+[2026-12-24 14:00:00] | 12345 | 12345-1703250000123456 | 192.168.1.100 | example.com | /index.php | GET | Mozilla/5.0 | exec | ls \| grep foo | /var/www/app.php:42 | BLOCK	(.*)(;|\||&&|\$\(|`)(.*)	@index.php:12 >> handle@/var/www/app.php:38 >> exec@/var/www/app.php:42
 ```
 
 12 pól rozdzielonych `|`; ostatnie pole zawiera trzy wartości rozdzielone tabulatorem: `action`, `rule`, `backtrace`.
@@ -252,56 +225,34 @@ Wpisy na whiteliście mają pierwszeństwo przed blacklistą.
 
 Zobacz `guard-notifier.py` oraz `notifier.env.example`.
 
-Kluczowe zachowanie:
-
-- Wymagane: `WECOM_URL_BLOCK`
-- Opcjonalne: `WECOM_URL_ALLOW` (z filtrem funkcji) i `WECOM_URL_LOG`
-- Okno deduplikacji (domyślnie 300 s)
-- Batchowanie (15 s / 30 zdarzeń)
-- Ochrona przed rate-limitem (60 s snu przy errcode 45009)
-- Obcinanie treści do limitu WeCom (4096 bajtów)
-- Wewnętrzna kolejka ograniczona do 10 000 zdarzeń
-
 ## Wydajność
 
-| Operacja                          | Przybliżony koszt | Uwagi |
-|-----------------------------------|-------------------|-------|
-| Request bez wywołań z hooka       | ~0                | Hook nie jest wchodzony |
-| Wywołanie przepuszczone (tylko log) | 10–20 µs        | Zapis głównego logu |
-| Wywołanie zablokowane + backtrace | 30–60 µs          | Tylko gdy `backtrace=1` |
-| Sprawdzenie reguł (< 200)         | 1–5 µs            | Skan liniowy |
-| Sprawdzenie reguł (≥ 200)         | ~1 µs + k×regexec | Lookup haszowy |
-
-Liczby są praktycznie identyczne od PHP 7.0 do 8.7.
+Liczby są praktycznie identyczne od PHP 7.0 do 8.7. Zapisy logów są chronione muteksem procesowym + `flock`.
 
 ## Uwagi dotyczące bezpieczeństwa
 
 - Rozszerzenie działa wewnątrz procesu PHP i widzi wszystkie argumenty funkcji.
 - Pliki logów mogą zawierać wrażliwe dane — ogranicz uprawnienia.
-- Tryb `block_all` jest najsilniejszy; używaj go w katalogach z niezaufanym kodem.
-- Reguły regex działają na stringowej reprezentacji argumentów — to warstwa defense-in-depth, nie pełny sandbox.
+- Tryb `block_all` jest najsilniejszy; używaj go (przez pliki polityk) w katalogach z niezaufanym kodem.
+- Reguły regex działają na stringowej reprezentacji argumentów — to warstwa defense-in-depth.
+- Polityki katalogów są celowo ograniczone (właściciel, grupa, uprawnienia, lokalizacja poza DOCUMENT_ROOT), aby uniemożliwić niezaufanym użytkownikom osłabienie ochrony.
 - Notifier WeCom wysyła fragmenty logów na zewnątrz — używaj dedykowanych webhooków.
-- W buildach ZTS dane reguł są chronione muteksem; zapisy logów dodatkowym muteksem + `flock`.
 
 ## Znane ograniczenia
 
-- Hookowane są tylko wymienione funkcje i `eval()`. Inne niebezpieczne API nie są objęte.
-- Ekstrakcja argumentów używa konwersji na string — złożone obiekty są rzutowane na string.
+- Hookowane są tylko wymienione funkcje i `eval()`.
+- Ekstrakcja argumentów używa konwersji na string.
 - Nieudane regexy są ignorowane po ostrzeżeniu.
-- **Zachowanie przeładowania**: W RINIT sprawdzany jest mtime zarówno `rules_file`, jak i `whitelist_file`. Plik nadpisany z identycznym mtime nie wywoła przeładowania. Dla natychmiastowego efektu użyj `guard_reload()` lub zrestartuj workery.
+- Auto-reload sprawdza mtime reguł/whitelisty w RINIT. Polityki są ładowane tylko przy MINIT.
 - Backtrace ograniczony do 5 klatek, bez argumentów.
-- **Ścieżka zapisu logu**: Każde zdarzenie wykonuje `fopen` + `flock` + `fprintf` + `fclose` pod muteksem procesowym. Bezpieczne między procesami, ale przy bardzo wysokim QPS wywołań z hooka może stać się wąskim gardłem.
-- **request_id**: Generowane jako `pid-nanosekundy-licznik`. Kolizje w tym samym procesie są praktycznie wyeliminowane.
-- **Przypadki brzegowe notifiera**: Wewnętrzna kolejka ma ograniczony rozmiar (10 000). Przy przepełnieniu zdarzenia są odrzucane.
+- `request_id` generowane jako `pid-nanosekundy-licznik`.
 
 ## Notatki projektowe
 
 - Whitelist ma pierwszeństwo przed blacklistą.
-- Tabela haszowa budowana jest dopiero od 200 reguł.
-- `request_id` generowane w RINIT jako `pid-nanosekundy-licznik`, zwalniane w RSHUTDOWN.
-- Znaki specjalne w argumentach i regułach są escape’owane przed logowaniem.
-- Muteks ZTS chroni wszystkie modyfikacje i odczyty tabeli reguł.
-- Dodatkowy muteks zawsze serializuje zapisy logów w ramach procesu.
+- Tabela haszowa budowana jest od 200 reguł.
+- Polityki katalogów używają dopasowania najdłuższego prefiksu po kanonizacji `realpath`.
+- Ładowanie polityk kończy się niepowodzeniem (fail-closed) przy błędach rozwiązywania właściciela/grupy.
 - Moduł jest rejestrowany jako `"guard"`.
 
 ---

@@ -3,12 +3,15 @@
 **php-guard** is a PHP extension that hooks a set of dangerous functions and `eval()`, logs every call, and can optionally block them according to configurable POSIX Extended Regular Expression rules.  
 It supports PHP 7.0 through 8.7 (including the current git master).
 
+**Current version:** 0.0.1-alpha (first release)
+
 ## Features
 
 - Hooks dangerous functions: `exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`, `putenv`, `dl`, `assert`, and `eval()`.
-- Three operating modes: `log` (log only), `block_all` (block every hooked call), and `block_pattern` (block calls whose arguments match a rule, with optional whitelist override).
-- Per-directory mode override via `.user.ini`.
-- Separate allow-log file (optional).
+- Operating modes: `log`, `block_all`, `block_pattern`, plus explicit `none`/`disabled`.
+- Secure directory policy system (`guard.policy_dir`) for per-path overrides (replaces `.user.ini` for security).
+- Configurable behaviour when no rules exist in `block_pattern` mode (`guard.empty_rules_action`).
+- Optional separate allow-log file.
 - Automatic rules reload when the rules or whitelist file changes.
 - Manual reload via `guard_reload()`.
 - Thread-safe rule access on ZTS builds.
@@ -29,7 +32,8 @@ Choose the one that suits you:
 
 The documentation covers:
 
-- Configuration directives (`php.ini` and `.user.ini`)
+- Configuration directives (`php.ini`)
+- Secure directory policies
 - Rules and whitelist file format
 - Log format
 - Building and installing (single-version and multi-version)
@@ -71,7 +75,7 @@ sudo apt-get install php8.6-guard
 The package is named `phpX.Y-guard` (e.g. `php8.6-guard`) and provides the virtual package `php-guard`.  
 It installs `guard.so`, enables the extension via `phpenmod`, and places a default `rules.conf` under `/etc/php-guard/<version>/`.
 
-See the full documentation for verification steps and configuration.
+See the full documentation for verification steps, directory policies, and configuration.
 
 ### Build from source (alternative)
 
@@ -101,7 +105,7 @@ echo "extension=guard.so" | sudo tee /etc/php/8.6/mods-available/guard.ini
 sudo phpenmod -v 8.6 guard
 ```
 
-4. **Configure** `guard.mode` and the rule/whitelist file paths as needed.  
+4. **Configure** `guard.mode`, rules, and (optionally) directory policies as needed.  
 For full configuration examples and explanations, see the documentation linked above.
 
 ## Repository Contents
@@ -114,14 +118,14 @@ For full configuration examples and explanations, see the documentation linked a
 * `notifier.env.example` – example environment file for the notifier
 * `docs/` – detailed documentation in English, Polish, and Chinese
 * `packaging/` – packaging templates (`guard.ini`, `rules.conf`, etc.)
-
+  
 ## Support the project
 
 If this plugin saves you time, you can support development:
 
 - **GitHub Sponsors:** [github.com/sponsors/wieslawgolec](https://github.com/sponsors/wieslawgolec)
-- **Buy Me a Coffee:** [buymeacoffee.com/wieslawgolec](https://buymeacoffee.com/wieslawgolec)
-
+- **Buy Me a Coffee:** [buymeacoffee.com/wieslawgolec](https://buymeacoffee.com/wieslawgolec)    
+    
 ## License
 
 This project is licensed under the **MIT License**.  
