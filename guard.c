@@ -256,15 +256,6 @@ static zend_string *get_server_var(const char *key)
     return Z_STR_P(val);
 }
 
-static zend_string *guard_escape_server_var(const char *key)
-{
-    zend_string *v = get_server_var(key);
-    if (!v) {
-        return NULL;
-    }
-    return guard_escape(ZSTR_VAL(v), ZSTR_LEN(v));
-}
-
 static zend_string *guard_escape(const char *s, size_t len)
 {
     smart_str out = {0};
@@ -285,6 +276,15 @@ static zend_string *guard_escape(const char *s, size_t len)
     }
     smart_str_0(&out);
     return out.s ? out.s : ZSTR_EMPTY_ALLOC();
+}
+
+static zend_string *guard_escape_server_var(const char *key)
+{
+    zend_string *v = get_server_var(key);
+    if (!v) {
+        return NULL;
+    }
+    return guard_escape(ZSTR_VAL(v), ZSTR_LEN(v));
 }
 
 static zend_long guard_mode_from_string(const char *v)
