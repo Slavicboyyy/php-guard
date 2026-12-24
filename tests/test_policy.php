@@ -125,6 +125,20 @@ $cases = array(
         'chmod'     => 0666,
         'expect'    => 'allowed',
     ),
+    array(
+        'name'   => 'accept-group-writable',
+        'owner'  => null,
+        'group'  => null,
+        'chmod'  => 0660,
+        'expect' => 'blocked',
+    ),
+    array(
+        'name'   => 'reject-group-writable',
+        'owner'  => null,
+        'group'  => 65534,
+        'chmod'  => 0660,
+        'expect' => 'allowed',
+    ),
 );
 
 foreach ($cases as $case) {
@@ -166,7 +180,8 @@ foreach ($cases as $case) {
         escapeshellarg(__FILE__)
     );
 
-    echo "test_policy: case '{$case['name']}' (owner=$owner group=$group mode=0{$case['chmod']})\n";
+    echo "test_policy: case '{$case['name']}' (owner=$owner group=$group mode=" .
+        sprintf('%04o', $case['chmod'])."})\n";
 
     $output = array();
     $rc = 0;

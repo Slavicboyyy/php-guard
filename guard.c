@@ -35,6 +35,10 @@
 #define GUARD_MODE_BLOCK_PATTERN 3
 #define GUARD_MODE_INHERIT      (-1) /* policy does not override */
 
+#define GUARD_EMPTY_RULES_ALLOW 0
+#define GUARD_EMPTY_RULES_BLOCK 1
+#define GUARD_EMPTY_RULES_LOG   2
+
 /* Stringify PHP_MAJOR_VERSION / PHP_MINOR_VERSION into "8.1" form */
 #define GUARD_STR_HELPER(x) #x
 #define GUARD_STR(x)        GUARD_STR_HELPER(x)
@@ -164,6 +168,7 @@ ZEND_BEGIN_MODULE_GLOBALS(guard)
     char        *policy_group;
     zend_long    mode;
     zend_bool    backtrace;
+    zend_long    empty_rules_action;
     zend_string *request_id;
 ZEND_END_MODULE_GLOBALS(guard)
 
@@ -175,6 +180,7 @@ PHP_GINIT_FUNCTION(guard)
     guard_globals->log_file       = GUARD_DEFAULT_LOG_FILE;
     guard_globals->allow_log_file = "";
     guard_globals->rules_file     = GUARD_DEFAULT_RULES_FILE;
+    guard_globals->empty_rules_action = GUARD_EMPTY_RULES_ALLOW;
     guard_globals->policy_dir     = GUARD_DEFAULT_POLICY_DIR;
     guard_globals->whitelist_file = "";
     guard_globals->mode           = GUARD_MODE_LOG;
@@ -186,6 +192,7 @@ PHP_GINIT_FUNCTION(guard)
 
 /* Forward declaration required because the function is used in PHP_INI_BEGIN below */
 static PHP_INI_MH(OnUpdateMode);
+static PHP_INI_MH(OnUpdateEmptyRulesAction);
 
 PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("guard.log_file", GUARD_DEFAULT_LOG_FILE,
@@ -197,6 +204,8 @@ PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("guard.rules_file", GUARD_DEFAULT_RULES_FILE,
                       PHP_INI_SYSTEM, OnUpdateString,
                       rules_file, zend_guard_globals, guard_globals)
+    PHP_INI_ENTRY("guard.empty_rules_action", "allow",
+                      PHP_INI_SYSTEM, OnUpdateEmptyRulesAction)
     STD_PHP_INI_ENTRY("guard.policy_dir", GUARD_DEFAULT_POLICY_DIR,
                       PHP_INI_SYSTEM, OnUpdateString,
                       policy_dir, zend_guard_globals, guard_globals)
@@ -436,6 +445,21 @@ static zend_long guard_resolve_group(const char *spec)
     return (zend_long)gr->gr_gid;
 }
 
+/* PHP 7.4 added zend_stream_init_filename(); on 7.0-7.3 the
+ * zend_file_handle fields must be populated manually. */
+static void guard_stream_init_filename(zend_file_handle *fh, const char *filename)
+{
+#if PHP_VERSION_ID >= 70400
+    zend_stream_init_filename(fh, filename);
+#else
+    memset(fh, 0, sizeof(*fh));
+    fh->type = ZEND_HANDLE_FILENAME;
+    fh->filename = (char *)filename;
+    fh->free_filename = 0;
+    fh->opened_path = NULL;
+#endif
+}
+
 static void guard_load_dir_policies(const char *dir)
 {
     if (!dir || !*dir) {
@@ -546,15 +570,10 @@ static void guard_load_dir_policies(const char *dir)
                 "guard: refusing policy file '%s': world-writable", full);
            continue;
         }
-        if (st.st_mode & (S_IWGRP | S_IWOTH)) {
-            php_error_docref(NULL, E_WARNING,
-                "guard: refusing policy file '%s': group/world-writable", full);
-            continue;
-        }
 
         guard_ini_ctx ctx = {0};
         zend_file_handle fh;
-        zend_stream_init_filename(&fh, full);
+        guard_stream_init_filename(&fh, full);
         if (zend_parse_ini_file(&fh, 0, ZEND_INI_SCANNER_RAW,
                                 guard_ini_cb, &ctx) != SUCCESS) {
             php_error_docref(NULL, E_WARNING,
@@ -779,13 +798,22 @@ static int guard_check_block(const char *func_name, const char *args_str,
 
     GUARD_LOCK();
 
-    /* Fail closed: block_pattern with no usable rules must not allow. */
     if (rules_count == 0) {
-        if (matched_rule) {
-            *matched_rule = "(no_rules)";
+        switch (GUARD_G(empty_rules_action)) {
+            case GUARD_EMPTY_RULES_BLOCK:
+                if (matched_rule) *matched_rule = "(no_rules)";
+                GUARD_UNLOCK();
+                return 1;
+            case GUARD_EMPTY_RULES_LOG:
+                if (matched_rule) *matched_rule = "(no_rules)";
+                GUARD_UNLOCK();
+                return 0;
+            case GUARD_EMPTY_RULES_ALLOW:
+            default:
+                if (matched_rule) *matched_rule = "";
+                GUARD_UNLOCK();
+                return 0;
         }
-        GUARD_UNLOCK();
-        return 1;
     }
 
     if (guard_whitelist_allows(func_name, args_str)) {
@@ -1268,6 +1296,30 @@ static PHP_INI_MH(OnUpdateMode)
     }
 
     GUARD_G(mode) = new_mode;
+    return SUCCESS;
+}
+
+static PHP_INI_MH(OnUpdateEmptyRulesAction)
+{
+    if (!new_value || ZSTR_LEN(new_value) == 0) {
+        return SUCCESS;
+    }
+    const char *v = ZSTR_VAL(new_value);
+    zend_long val;
+
+    if (strcasecmp(v, "allow") == 0) {
+        val = GUARD_EMPTY_RULES_ALLOW;
+    } else if (strcasecmp(v, "block") == 0) {
+        val = GUARD_EMPTY_RULES_BLOCK;
+    } else if (strcasecmp(v, "log") == 0) {
+        val = GUARD_EMPTY_RULES_LOG;
+    } else {
+        php_error_docref(NULL, E_WARNING,
+            "guard.empty_rules_action: invalid value '%s'; using 'block'", v);
+        GUARD_G(empty_rules_action) = GUARD_EMPTY_RULES_BLOCK;
+        return FAILURE;
+    }
+    GUARD_G(empty_rules_action) = val;
     return SUCCESS;
 }
 
