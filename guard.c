@@ -25,6 +25,8 @@
 #include <stdatomic.h>
 #include <pwd.h>
 #include <grp.h>
+#include <ctype.h>
+#include <sys/random.h>
 
 #define GUARD_VERSION "0.0.1-alpha"
 
@@ -247,6 +249,66 @@ PHP_INI_BEGIN()
                       max_log_size, zend_guard_globals, guard_globals)
 PHP_INI_END()
 
+static int guard_random_bytes(void *buf, size_t len)
+{
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = read(fd, (char *)buf + off, len - off);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            close(fd);
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    close(fd);
+    return 0;
+}
+
+static void guard_generate_request_id(void)
+{
+    unsigned char rnd[16];
+    char hex[33];
+
+    if (guard_random_bytes(rnd, sizeof(rnd)) == 0) {
+        static const char h[] = "0123456789abcdef";
+        for (size_t i = 0; i < sizeof(rnd); i++) {
+            hex[i * 2]     = h[rnd[i] >> 4];
+            hex[i * 2 + 1] = h[rnd[i] & 0x0f];
+        }
+        hex[32] = '\0';
+    } else {
+        snprintf(hex, sizeof(hex), "%08x%08x%08x%08x",
+                 (unsigned)getpid(),
+                 (unsigned)time(NULL),
+                 (unsigned)clock(),
+                 (unsigned)rand());
+    }
+
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    unsigned long long ns =
+        (unsigned long long)ts.tv_sec * 1000000000ULL +
+        (unsigned long long)ts.tv_nsec;
+    unsigned long long cnt = atomic_fetch_add(&guard_request_counter, 1);
+
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf), "%s-%d-%llu-%llu",
+                     hex, (int)getpid(), ns, cnt);
+
+    if (GUARD_G(request_id)) {
+        zend_string_release(GUARD_G(request_id));
+    }
+    GUARD_G(request_id) = zend_string_init(buf, n > 0 ? (size_t)n : 0, 0);
+}
+
 static zend_string *get_server_var(const char *key)
 {
     zval *server = &PG(http_globals)[TRACK_VARS_SERVER];
@@ -464,6 +526,40 @@ static zend_long guard_resolve_owner(const char *spec)
     return (zend_long)pw->pw_uid;
 }
 
+static int guard_validate_policy_fd(int fd, const char *label,
+                                    zend_long want_uid,
+                                    zend_long want_gid,
+                                    struct stat *st_out)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        php_error_docref(NULL, E_WARNING,
+            "guard: refusing non-regular file '%s'", label);
+        return -1;
+    }
+    if (want_uid >= 0 && (zend_long)st.st_uid != want_uid) {
+        php_error_docref(NULL, E_WARNING,
+            "guard: refusing '%s': owner uid=%u, expected %ld",
+            label, (unsigned)st.st_uid, (long)want_uid);
+        return -1;
+    }
+    if (want_gid >= 0 && (zend_long)st.st_gid != want_gid) {
+        php_error_docref(NULL, E_WARNING,
+            "guard: refusing '%s': group gid=%u, expected %ld",
+            label, (unsigned)st.st_gid, (long)want_gid);
+        return -1;
+    }
+    if (st.st_mode & S_IWOTH) {
+        php_error_docref(NULL, E_WARNING,
+            "guard: refusing '%s': world-writable", label);
+        return -1;
+    }
+    if (st_out) {
+        *st_out = st;
+    }
+    return 0;
+}
+
 static int guard_open_secure_file(const char *path,
                                   zend_long want_uid,
                                   zend_long want_gid,
@@ -488,41 +584,12 @@ static int guard_open_secure_file(const char *path,
         return -1;
     }
 
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        php_error_docref(NULL, E_WARNING,
-            "guard: refusing non-regular file '%s'", path);
-        close(fd);
-        return -1;
-    }
-
-    if (want_uid >= 0 && (zend_long)st.st_uid != want_uid) {
-        php_error_docref(NULL, E_WARNING,
-            "guard: refusing '%s': owner uid=%u, expected %ld",
-            path, (unsigned)st.st_uid, (long)want_uid);
-        close(fd);
-        return -1;
-    }
-
-    if (want_gid >= 0 && (zend_long)st.st_gid != want_gid) {
-        php_error_docref(NULL, E_WARNING,
-            "guard: refusing '%s': group gid=%u, expected %ld",
-            path, (unsigned)st.st_gid, (long)want_gid);
-        close(fd);
-        return -1;
-    }
-
-    if (st.st_mode & S_IWOTH) {
-        php_error_docref(NULL, E_WARNING,
-            "guard: refusing '%s': world-writable", path);
+    if (guard_validate_policy_fd(fd, path, want_uid, want_gid, st_out) != 0) {
         close(fd);
         return -1;
     }
 
     *fd_out = fd;
-    if (st_out) {
-        *st_out = st;
-    }
     return 0;
 }
 
@@ -581,6 +648,39 @@ static int guard_parse_ini_fd(int fd, zend_ini_parser_cb_t cb, void *arg)
     return ret;
 }
 
+static int guard_open_secure_at(int dirfd, const char *name,
+                                zend_long want_uid,
+                                zend_long want_gid,
+                                int *fd_out,
+                                struct stat *st_out)
+{
+    int flags = O_RDONLY | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#else
+    php_error_docref(NULL, E_WARNING,
+        "guard: O_NOFOLLOW unavailable; refusing '%s'", name);
+    return -1;
+#endif
+
+    int fd = openat(dirfd, name, flags);
+    if (fd < 0) {
+        if (errno != ENOENT) {
+            php_error_docref(NULL, E_WARNING,
+                "guard: cannot open '%s': %s", name, strerror(errno));
+        }
+        return -1;
+    }
+
+    if (guard_validate_policy_fd(fd, name, want_uid, want_gid, st_out) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    *fd_out = fd;
+    return 0;
+}
+
 static void guard_load_dir_policies(const char *dir)
 {
     if (!dir || !*dir) {
@@ -626,13 +726,19 @@ static void guard_load_dir_policies(const char *dir)
         free(pd);
     }
 
-    DIR *dp = opendir(dir);
-    if (!dp) {
+    int dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dirfd < 0) {
         if (errno != ENOENT) {
             php_error_docref(NULL, E_WARNING,
-                "guard: cannot open dir policy directory '%s': %s",
+                "guard: cannot open policy directory '%s': %s",
                 dir, strerror(errno));
         }
+        return;
+    }
+
+    DIR *dp = fdopendir(dirfd);
+    if (!dp) {
+        close(dirfd);
         return;
     }
 
@@ -664,15 +770,26 @@ static void guard_load_dir_policies(const char *dir)
         files[j] = cur;
     }
 
+    /* Re-open the directory for openat().  If this fails we still free
+     * the name list and return. */
+    int dirfd2 = guard_open_policy_dir(dir);
+    if (dirfd2 < 0) {
+        for (size_t i = 0; i < file_cnt; i++) {
+            zend_string_release(files[i]);
+        }
+        free(files);
+        return;
+    }    
+
     for (size_t i = 0; i < file_cnt; i++) {
         char full[PATH_MAX];
         snprintf(full, sizeof(full), "%s/%s", dir, ZSTR_VAL(files[i]));
 
          int fd;
          struct stat st;
-         if (guard_open_secure_file(full, want_uid, want_gid, &fd, &st) != 0) {
+        if (guard_open_secure_at(dirfd2, name, want_uid, want_gid, &fd, &st) != 0) {
             continue;
-         }
+        }
 
          guard_ini_ctx ctx = {0};
          int parse_ret = guard_parse_ini_fd(fd, guard_ini_cb, &ctx);
@@ -725,18 +842,30 @@ static void guard_load_dir_policies(const char *dir)
             }
         }
 
-        guard_dir_policy *pol = calloc(1, sizeof(*pol));
+        /* Grow the policy array.  Avoid the intermediate calloc that
+         * the previous version leaked.  Keep the old pointer on failure. */
+        guard_dir_policy *new_arr = realloc(guard_dir_policies,
+            sizeof(*guard_dir_policies) * (guard_dir_policy_count + 1));
+        if (!new_arr) {
+            free(canon);
+            free(ctx.allow_log_file);
+            php_error_docref(NULL, E_WARNING,
+                "guard: out of memory loading policies");
+            break;
+        }
+        guard_dir_policies = new_arr;
+
+        guard_dir_policy *pol = &guard_dir_policies[guard_dir_policy_count++];
+        memset(pol, 0, sizeof(*pol));
         pol->path = canon;
         pol->path_len = strlen(canon);
         pol->mode = ctx.seen_mode ? ctx.mode : (zend_long)GUARD_MODE_INHERIT;
         pol->allow_log_file = ctx.allow_log_file;
-        pol->source = strdup(ZSTR_VAL(files[i]));
-
-        guard_dir_policies = realloc(guard_dir_policies,
-            sizeof(*guard_dir_policies) * (guard_dir_policy_count + 1));
-        guard_dir_policies[guard_dir_policy_count++] = *pol;
+        pol->source = strdup(name);
     }
 
+    close(dirfd2);
+    
     for (size_t i = 0; i < file_cnt; i++) {
         zend_string_release(files[i]);
     }
@@ -780,9 +909,11 @@ static void guard_load_file(const char *path,
         return;
     }
 
-    char line[4096];
+    char *line = NULL;
+    size_t linecap = 0;
+    ssize_t nread;
     int lineno = 0;
-    while (fgets(line, sizeof(line), fp)) {
+    while ((nread = getline(&line, &linecap, fp)) != -1) {
         lineno++;
         size_t len = strlen(line);
         while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r'))
@@ -925,6 +1056,13 @@ static int guard_check_block(const char *func_name, const char *args_str,
 
     if (mode == GUARD_MODE_LOG) return 0;
     if (mode == GUARD_MODE_BLOCK_ALL) {
+        GUARD_LOCK();
+        int wl = guard_whitelist_allows(func_name, args_str);
+        GUARD_UNLOCK();
+        if (wl) {
+            if (matched_rule) *matched_rule = "(whitelist)";
+            return 0;
+        }
         if (matched_rule) *matched_rule = "(block_all)";
         return 1;
     }
@@ -1223,6 +1361,78 @@ typedef void (*zif_handler)(INTERNAL_FUNCTION_PARAMETERS);
 static zif_handler  orig_handlers[10];
 static const char  *hooked_names[10];
 
+static int guard_is_shell_func(const char *fn)
+{
+    return strcmp(fn, "exec") == 0 ||
+           strcmp(fn, "system") == 0 ||
+           strcmp(fn, "shell_exec") == 0 ||
+           strcmp(fn, "passthru") == 0 ||
+           strcmp(fn, "proc_open") == 0 ||
+           strcmp(fn, "popen") == 0 ||
+           strcmp(fn, "pcntl_exec") == 0;
+}
+
+static void guard_append_shell_normalized(smart_str *out,
+                                          const char *s, size_t len)
+{
+    int sq = 0, dq = 0;
+
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+
+        if (c == '\\' && !sq && i + 1 < len) {
+            unsigned char n = (unsigned char)s[++i];
+            if (n == 'x' && i + 2 < len &&
+                isxdigit((unsigned char)s[i + 1]) &&
+                isxdigit((unsigned char)s[i + 2])) {
+                char h[3] = { s[i + 1], s[i + 2], 0 };
+                smart_str_appendc(out, (char)strtoul(h, NULL, 16));
+                i += 2;
+                continue;
+            }
+            if (n >= '0' && n <= '7') {
+                unsigned int v = n - '0';
+                int digits = 1;
+                while (digits < 3 && i + 1 < len &&
+                       s[i + 1] >= '0' && s[i + 1] <= '7') {
+                    v = v * 8 + (unsigned)(s[++i] - '0');
+                    digits++;
+                }
+                smart_str_appendc(out, (char)v);
+                continue;
+            }
+            smart_str_appendc(out, (char)n);
+            continue;
+        }
+
+        if (c == '\'' && !dq) { sq = !sq; continue; }
+        if (c == '"'  && !sq) { dq = !dq; continue; }
+
+        if (!sq && c == '$') {
+            if (i + 6 <= len && memcmp(s + i, "${IFS}", 6) == 0) {
+                smart_str_appendc(out, ' ');
+                i += 5;
+                continue;
+            }
+            if (i + 4 <= len && memcmp(s + i, "$IFS", 4) == 0) {
+                char next = (i + 4 < len) ? s[i + 4] : 0;
+                if (!isalnum((unsigned char)next) && next != '_') {
+                    smart_str_appendc(out, ' ');
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+
+        if (!sq && (c == '\n' || c == '\r' || c == '\t')) {
+            smart_str_appendc(out, ' ');
+            continue;
+        }
+
+        smart_str_appendc(out, (char)c);
+    }
+}
+
 static void guard_hook_generic(
     INTERNAL_FUNCTION_PARAMETERS,
     const char *func_name,
@@ -1286,6 +1496,23 @@ static void guard_hook_generic(
 
     const char *rule = "";
     int block = guard_check_block(func_name, args_str, &rule);
+
+    if (!block && args.s && guard_is_shell_func(func_name)) {
+        smart_str norm = {0};
+        guard_append_shell_normalized(&norm, args_str, strlen(args_str));
+        smart_str_0(&norm);
+
+        if (norm.s && ZSTR_LEN(norm.s) > 0) {
+            const char *rule2 = "";
+            block = guard_check_block(func_name, ZSTR_VAL(norm.s), &rule2);
+            if (block) {
+                rule = rule2;
+            }
+        }
+        if (norm.s) {
+            zend_string_release(norm.s);
+        }
+    }
 
     if (GUARD_G(mode) == GUARD_MODE_LOG) {
         block = 0;
@@ -1519,10 +1746,8 @@ static void guard_check_uncovered_sinks(void)
         }
     }
 
-    /* imap_open() is a known RCE vector (CVE-2018-19518) and is not
-     * reachable through the existing hooks. The startup hook table now
-     * includes imap_open, but the warning still matters if the extension
-     * was not found at MINIT or the hook failed to install. */
+    /* imap_open() is a known RCE vector (CVE-2018-19518). It is not in
+     * the hook table; this warning is the only runtime signal. */
     if (zend_hash_str_exists(&module_registry, "imap", sizeof("imap") - 1)) {
         php_error_docref(NULL, E_WARNING,
             "guard: imap extension is loaded; imap_open() is a known RCE "
@@ -1618,17 +1843,7 @@ PHP_RINIT_FUNCTION(guard)
     GUARD_G(log_lines_this_request) = 0;
     GUARD_G(log_limit_reached) = 0;
 
-    /* request_id = pid-nanoseconds-counter (unique even under microsecond concurrency) */
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    unsigned long long ns = (unsigned long long)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
-    unsigned long long cnt = atomic_fetch_add(&guard_request_counter, 1);
-
-    char buf[96];
-    int n = snprintf(buf, sizeof(buf), "%d-%llu-%llu",
-                     (int)getpid(), ns, cnt);
-    if (GUARD_G(request_id)) zend_string_release(GUARD_G(request_id));
-    GUARD_G(request_id) = zend_string_init(buf, n > 0 ? n : 0, 0);
+    guard_generate_request_id();
 
     /* Auto-reload when rules or whitelist file mtime changes */
     static time_t last_rules_mtime = 0;

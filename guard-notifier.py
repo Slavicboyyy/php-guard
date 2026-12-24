@@ -6,6 +6,19 @@ from dataclasses import dataclass
 import re
 from urllib.parse import urlsplit
 
+WECOM_URL_BLOCK  = os.environ.get("WECOM_URL_BLOCK", "")
+WECOM_URL_ALLOW  = os.environ.get("WECOM_URL_ALLOW", "")
+WECOM_URL_LOG    = os.environ.get("WECOM_URL_LOG", "")
+LOG_FILE         = os.environ.get("PHPGUARD_LOG", "/var/log/php-guard.log")
+MIN_ACTION       = os.environ.get("MIN_ACTION", "BLOCK").upper()
+ALLOW_FUNCS      = set(f.strip() for f in
+                       os.environ.get("ALLOW_FUNC_FILTER", "").split(",") if f.strip())
+DEDUP_WINDOW     = float(os.environ.get("DEDUP_WINDOW", "300"))
+BATCH_WINDOW     = float(os.environ.get("BATCH_WINDOW", "15"))
+BATCH_MAX        = int(os.environ.get("BATCH_MAX", "30"))
+RATE_LIMIT       = int(os.environ.get("RATE_LIMIT_PER_MIN", "18"))
+MAX_CONTENT      = int(os.environ.get("MAX_CONTENT", "3800"))
+
 EXFIL_GUARD = os.environ.get("NOTIFIER_EXFIL_GUARD", "1") != "0"
 INCLUDE_ARGS = os.environ.get("NOTIFIER_INCLUDE_ARGS", "0") == "1"
 INCLUDE_BACKTRACE = os.environ.get("NOTIFIER_INCLUDE_BACKTRACE", "0") == "1"
@@ -57,20 +70,6 @@ def safe_uri(uri: str) -> str:
     if not INCLUDE_URI_QUERY or not p.query:
         return path
     return path + "?" + redact_secrets(p.query)
-
-
-WECOM_URL_BLOCK  = os.environ.get("WECOM_URL_BLOCK", "")
-WECOM_URL_ALLOW  = os.environ.get("WECOM_URL_ALLOW", "")
-WECOM_URL_LOG    = os.environ.get("WECOM_URL_LOG", "")
-LOG_FILE         = os.environ.get("PHPGUARD_LOG", "/var/log/php-guard.log")
-MIN_ACTION       = os.environ.get("MIN_ACTION", "BLOCK").upper()
-ALLOW_FUNCS      = set(f.strip() for f in
-                       os.environ.get("ALLOW_FUNC_FILTER", "").split(",") if f.strip())
-DEDUP_WINDOW     = float(os.environ.get("DEDUP_WINDOW", "300"))
-BATCH_WINDOW     = float(os.environ.get("BATCH_WINDOW", "15"))
-BATCH_MAX        = int(os.environ.get("BATCH_MAX", "30"))
-RATE_LIMIT       = int(os.environ.get("RATE_LIMIT_PER_MIN", "18"))
-MAX_CONTENT      = int(os.environ.get("MAX_CONTENT", "3800"))
 
 if not WECOM_URL_BLOCK:
     print("FATAL: WECOM_URL_BLOCK not set", file=sys.stderr); sys.exit(2)
