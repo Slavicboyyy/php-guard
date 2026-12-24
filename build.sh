@@ -6,7 +6,7 @@ SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_ROOT="${SRC_DIR}/build"
 
 detect_versions() {
-    ls /usr/bin/phpize[0-9]* 2>/dev/null | sed 's|.*/phpize||' | sort -V
+    ls /usr/bin/phpize[0-9]* 2>/dev/null | sed 's|.*/phpize||' | sort -V || true
 }
 
 build_for() {
@@ -32,11 +32,17 @@ build_for() {
     (
         cd "$bdir"
         "$phpize"
-        ./configure --with-php-config="$phpconfig" --enable-php-guard
+        ./configure --with-php-config="$phpconfig" --enable-guard
         make -j"$(nproc)"
     )
 
-    echo "OK: ${bdir}/modules/php-guard.so"
+    local so="${bdir}/modules/guard.so"
+    if [[ ! -f "$so" ]]; then
+        echo "ERROR: expected ${so} was not built" >&2
+        return 1
+    fi
+
+    echo "OK: ${so}"
 }
 
 main() {
