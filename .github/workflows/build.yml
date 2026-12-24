@@ -177,6 +177,7 @@ jobs:
           run_with_gdb "BLOCK_PATTERN mode" \
             php $EXT -d guard.mode=block_pattern \
                 $OWN \
+                -d guard.allow_runtime_reload=1 \
                 -d guard.rules_file=/tmp/php-guard-rules-pattern.txt \
                 -d guard.whitelist_file=/tmp/php-guard-whitelist-pattern.txt \
                 -d guard.log_file=/tmp/php-guard-block-pattern.log \
@@ -189,6 +190,7 @@ jobs:
           run_with_gdb "empty_rules_action default = block" \
             php $EXT -d guard.mode=block_pattern \
                 $OWN \
+                -d guard.allow_runtime_reload=1 \
                 -d guard.rules_file=/tmp/php-guard-rules-empty.txt \
                 -d guard.log_file=/tmp/php-guard-empty.log \
                 tests/test_empty_rules_block.php
@@ -236,6 +238,7 @@ jobs:
           run_with_gdb "Rules symlink refused" \
             php $EXT -d guard.mode=block_pattern \
                 $OWN_SKIP \
+                -d guard.allow_runtime_reload=1 \
                 -d guard.empty_rules_action=block \
                 -d guard.rules_file=/tmp/php-guard-rules-symlink.txt \
                 -d guard.log_file=/tmp/php-guard-symlink.log \
@@ -248,6 +251,7 @@ jobs:
           run_with_gdb "Log escaping" \
             php $EXT -d guard.mode=block_pattern \
                 $OWN \
+                -d guard.allow_runtime_reload=1 \
                 -d guard.rules_file=/tmp/php-guard-rules-logesc.txt \
                 -d guard.log_file=/tmp/php-guard-logesc.log \
                 tests/test_log_escape.php
