@@ -35,34 +35,66 @@ jobs:
 
       - name: Lint default rules file
         run: |
-          set -e
+          set -euo pipefail
           FILE=rules.conf
-          test -f "$FILE"
-          # Every non-comment, non-empty line must have a separator and a
-          # non-empty regex.  This catches accidental space-conversion from
-          # editors and malformed rows added during a merge.
+
+          if [ ! -f "$FILE" ]; then
+            echo "::error::rules.conf not found in repo root"
+            exit 1
+          fi
+
+          echo "Linting $FILE: $(wc -l < "$FILE") lines, $(wc -c < "$FILE") bytes"
+          if grep -q $'\r' "$FILE"; then
+            echo "::warning::$FILE contains CR bytes (CRLF line endings)"
+            echo "  CRLF is accepted by the loader, but convert to LF for consistency"
+          fi
+
+          # Reject CR bytes not at line end (would corrupt a pattern).
+          if LC_ALL=C grep -qP '\r(?!\n)' "$FILE" 2>/dev/null; then
+            echo "::error::$FILE has CR bytes mid-line"
+            LC_ALL=C grep -nP '\r(?!\n)' "$FILE" | head -10 || true
+            exit 1
+          fi
+
+          # Reject non-printable control chars other than TAB/LF/CR.
+          if LC_ALL=C grep -qP '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]' "$FILE" 2>/dev/null; then
+            echo "::error::$FILE has non-printable control characters"
+            LC_ALL=C grep -nP '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]' "$FILE" | head -10 || true
+            exit 1
+          fi
+
+          # Every non-comment, non-whitespace-only line must have a separator
+          # followed by a non-empty pattern.  Whitespace-only lines and comment
+          # lines are skipped.
           php -r '
             $f = "rules.conf";
-            $lines = file($f, FILE_IGNORE_NEW_LINES);
+            $lines = file($f);
+            if ($lines === false) {
+              fwrite(STDERR, "Cannot read $f\n");
+              exit(2);
+            }
             $bad = 0;
-            foreach ($lines as $n => $line) {
-              $line = rtrim($line, "\r");
-              if ($line === "" || $line[0] === "#") continue;
-              if (!preg_match("/^(\S+)[\t ]+(.+)$/", $line, $m)) {
-                echo "line " . ($n+1) . ": missing separator: $line\n";
-                $bad++; continue;
+            $rules = 0;
+            foreach ($lines as $n => $raw) {
+              $line = rtrim($raw, "\r\n");
+              if (trim($line) === "" || $line[0] === "#") {
+                continue;
               }
-              if ($m[2] === "") {
-                echo "line " . ($n+1) . ": empty pattern\n";
+              $rules++;
+              if (!preg_match("/^(\S+)[\t ]+(.+)$/", $line, $m)) {
+                fwrite(STDERR, "line " . ($n+1) . ": no separator or empty pattern: "
+                     . var_export($line, true) . "\n");
                 $bad++;
               }
             }
+            if ($rules === 0) {
+              fwrite(STDERR, "no rules found in $f\n");
+              exit(1);
+            }
+            fwrite(STDOUT, "OK: $rules rules checked, $bad problems\n");
             exit($bad ? 1 : 0);
           '
-          # No carriage returns or control chars other than TAB/LF.
-          ! grep -q $'\r' "$FILE"
-          ! LC_ALL=C grep -qP '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]' "$FILE"
-
+          
       - name: Build extension
         run: |
           phpize
