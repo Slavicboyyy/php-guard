@@ -160,6 +160,7 @@ jobs:
             php $EXT -d guard.mode=block_pattern \
                 -d guard.rules_file=/tmp/php-guard-rules-reload.txt \
                 -d guard.log_file=/tmp/php-guard-reload.log \
+                -d guard.allow_runtime_reload=1 \
                 tests/test_reload.php
           RC_RL=$?
           

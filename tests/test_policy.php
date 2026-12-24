@@ -9,6 +9,36 @@
 // Parent and child run in separate PHP processes because policy is loaded
 // at MINIT and cannot be changed mid-request.
 
+// --- gdb detection (Linux) ---------------------------------------------------
+//
+// When the parent is being traced (TracerPid != 0) and the tracer is gdb,
+// wrap children in gdb too so crashes in the child produce a backtrace.
+// GUARD_TEST_CHILD_GDB=1 forces the wrap even if the parent is not traced.
+//
+// Compatible with PHP 7.0+: no return types, no arrow functions, no ??.
+
+function guard_is_under_gdb() {
+    $status = @file_get_contents('/proc/self/status');
+    if ($status === false) {
+        return false;
+    }
+    if (!preg_match('/^TracerPid:\s*(\d+)/m', $status, $m)) {
+        return false;
+    }
+    $pid = (int)$m[1];
+    if ($pid === 0) {
+        return false;
+    }
+    $exe = @readlink('/proc/' . $pid . '/exe');
+    if ($exe === false) {
+        return false;
+    }
+    return stripos(basename($exe), 'gdb') === 0;
+}
+
+$child_gdb = (getenv('GUARD_TEST_CHILD_GDB') === '1') || guard_is_under_gdb();
+echo "test_policy: child gdb wrapper: " . ($child_gdb ? 'yes' : 'no') . "\n";
+
 /**
  * Find the absolute path of the loaded guard.so via /proc/self/maps.
  * PHP 7.0+ compatible.
@@ -180,6 +210,42 @@ foreach ($cases as $case) {
         escapeshellarg(__FILE__)
     );
 
+
+    $child_argv = array(
+        $php_bin,
+        '-d', 'extension=' . $ext_path,
+        '-d', 'guardallow_runtime_reload=1',
+        '-d', 'guard.policy_dir=' . $policy_dir,
+        '-d', 'guard.mode=log',
+        '-d', 'guard.policy_owner=' . $owner,
+        '-d', 'guard.policy_group=' . $group,
+        '-d', 'guard.rules_file=',
+            __FILE__
+    );
+
+    if ($child_gdb) {
+        $gdb_prefix = array(
+            'gdb',
+            '--batch',
+            '-ex', 'set pagination off',
+            '-ex', 'set confirm off',
+            '-ex', 'run',
+            '-ex', 'bt full',
+            '-ex', 'thread apply all bt full',
+            '--args'
+        );
+        $child_argv = array_merge($gdb_prefix, $child_argv);
+    }
+
+    $quoted = array();
+    foreach ($child_argv as $arg) {
+        $quoted[] = escapeshellarg($arg);
+    }
+
+    $cmd = 'GUARD_POLICY_TEST_CHILD=1 GUARD_POLICY_TEST_EXPECT='
+        . escapeshellarg($case['expect'])
+        . ' ' . implode(' ', $quoted) . ' 2>&1';
+
     echo "test_policy: case '{$case['name']}' (owner=$owner group=$group mode=" .
         sprintf('%04o', $case['chmod'])."})\n";
 
@@ -190,14 +256,47 @@ foreach ($cases as $case) {
     @unlink($policy_file);
     @rmdir($policy_dir);
 
+    $child_pass = 0;
+    $child_fail = 0;
+    $crashed = false;
     foreach ($output as $line) {
         echo "  $line\n";
         if (strpos($line, 'PASS:') === 0) {
-            $total_pass++;
+            $child_pass++;
         }
         if (strpos($line, 'FAIL:') === 0) {
-            $total_fail++;
+            $child_fail++;
         }
+        // gdb-side signals
+        if (strpos($line, 'Program received signal') !== false) {
+            $crashed = true;
+        }
+        // shell-side messages when gdb is not wrapping
+        if (strpos($line, 'Segmentation fault') !== false) {
+            $crashed = true;
+        }
+        if (strpos($line, 'SIGSEGV') !== false) {
+            $crashed = true;
+        }
+        if (strpos($line, 'SIGABRT') !== false) {
+            $crashed = true;
+        }
+        if (strpos($line, 'SIGBUS') !== false) {
+            $crashed = true;
+        }
+    }
+
+    if ($crashed) {
+        echo "  CRASH: child crashed"
+            . ($child_gdb ? " (backtrace above)" : " (rerun under gdb or set GUARD_TEST_CHILD_GDB=1)")
+            . "\n";
+        $total_fail++;
+    } elseif ($child_pass === 0 && $child_fail === 0) {
+        echo "  FAIL: child produced no test results (rc=$rc)\n";
+        $total_fail++;
+    } else {
+        $total_pass += $child_pass;
+        $total_fail += $child_fail;
     }
 }
 
