@@ -13,9 +13,10 @@ if (!extension_loaded('guard')) {
 }
 
 $rules_path = ini_get('guard.rules_file');
-if (!is_readable($rules_path) || filesize($rules_path) === 0) {
-    echo "SKIP: shipped rules file not found at $rules_path\n";
-    exit(0);
+if (!$rules_path || !is_readable($rules_path) || filesize($rules_path) === 0) {
+    echo "FAIL: rules file not readable at '"
+        . var_export($rules_path, true) . "'\n";
+    exit(1);
 }
 
 $payloads = [

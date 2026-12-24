@@ -36,20 +36,16 @@ jobs:
       - name: Lint default rules file
         run: |
           set -euo pipefail
-          FILE=rules.conf
-
-          if [ ! -f "$FILE" ]; then
-            echo "::error::rules.conf not found in repo root"
-            exit 1
-          fi
+          FILE=packaging/rules.conf
+          test -f "$FILE"
 
           echo "Linting $FILE: $(wc -l < "$FILE") lines, $(wc -c < "$FILE") bytes"
+
           if grep -q $'\r' "$FILE"; then
             echo "::warning::$FILE contains CR bytes (CRLF line endings)"
-            echo "  CRLF is accepted by the loader, but convert to LF for consistency"
           fi
 
-          # Reject CR bytes not at line end (would corrupt a pattern).
+          # Reject CR bytes mid-line (would corrupt a pattern).
           if LC_ALL=C grep -qP '\r(?!\n)' "$FILE" 2>/dev/null; then
             echo "::error::$FILE has CR bytes mid-line"
             LC_ALL=C grep -nP '\r(?!\n)' "$FILE" | head -10 || true
@@ -64,33 +60,23 @@ jobs:
           fi
 
           # Every non-comment, non-whitespace-only line must have a separator
-          # followed by a non-empty pattern.  Whitespace-only lines and comment
-          # lines are skipped.
+          # followed by a non-empty pattern.
           php -r '
-            $f = "rules.conf";
+            $f = "packaging/rules.conf";
             $lines = file($f);
-            if ($lines === false) {
-              fwrite(STDERR, "Cannot read $f\n");
-              exit(2);
-            }
-            $bad = 0;
-            $rules = 0;
+            if ($lines === false) { fwrite(STDERR, "Cannot read $f\n"); exit(2); }
+            $bad = 0; $rules = 0;
             foreach ($lines as $n => $raw) {
               $line = rtrim($raw, "\r\n");
-              if (trim($line) === "" || $line[0] === "#") {
-                continue;
-              }
+              if (trim($line) === "" || $line[0] === "#") continue;
               $rules++;
               if (!preg_match("/^(\S+)[\t ]+(.+)$/", $line, $m)) {
-                fwrite(STDERR, "line " . ($n+1) . ": no separator or empty pattern: "
-                     . var_export($line, true) . "\n");
+                fwrite(STDERR, "line ".($n+1).": no separator or empty pattern: "
+                      . var_export($line, true)."\n");
                 $bad++;
               }
             }
-            if ($rules === 0) {
-              fwrite(STDERR, "no rules found in $f\n");
-              exit(1);
-            }
+            if ($rules === 0) { fwrite(STDERR, "no rules found in $f\n"); exit(1); }
             fwrite(STDOUT, "OK: $rules rules checked, $bad problems\n");
             exit($bad ? 1 : 0);
           '
@@ -185,9 +171,6 @@ jobs:
           RC_BA=$?
 
           # ---- BLOCK_PATTERN (rules + whitelist written by the test) ----
-          # The PHP test overwrites both files, so pre-create empty ones
-          # owned by the current user.  The test's own content is what the
-          # guard actually loads.
           : > /tmp/php-guard-rules-pattern.txt
           : > /tmp/php-guard-whitelist-pattern.txt
 
@@ -212,8 +195,6 @@ jobs:
           RC_EMPTY=$?
 
           # ---- Policy directory (drop-in, owner/group checks) ----
-          # The parent sets its own owner/group per case; the outer process
-          # only needs to be able to spawn children.
           run_with_gdb "Policy directory" \
             env GUARD_TEST_CHILD_GDB=1 \
             php $EXT -d guard.mode=log \
@@ -272,11 +253,11 @@ jobs:
                 tests/test_log_escape.php
           RC_ESC=$?
 
-          # ---- Hardened default rules ----
+          # ---- Hardened default rules (shipped packaging/rules.conf) ----
           run_with_gdb "Default rules hardening" \
             php $EXT -d guard.mode=block_pattern \
                 $OWN \
-                -d guard.rules_file=${{ github.workspace }}/rules.conf \
+                -d "guard.rules_file=$PWD/packaging/rules.conf" \
                 -d guard.log_file=/tmp/php-guard-defrules.log \
                 tests/test_default_rules.php
           RC_DEF=$?
@@ -293,6 +274,7 @@ jobs:
           [ $RC_SYM   -eq 0 ] && \
           [ $RC_ESC   -eq 0 ] && \
           [ $RC_DEF   -eq 0 ]
+
   ownership-test:
     runs-on: ubuntu-latest
     needs: build
