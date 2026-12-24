@@ -9,9 +9,12 @@
 #include "zend_extensions.h"
 #include "zend_builtin_functions.h"
 #include "zend_smart_str.h"
+#include "zend_ini_scanner.h"
+#include "SAPI.h"
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <fcntl.h>
 #include <time.h>
 #include <regex.h>
 #include <unistd.h>
@@ -20,23 +23,32 @@
 #include <strings.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <pwd.h>
+#include <grp.h>
 
-#define GUARD_VERSION "1.1.2"
+#define GUARD_VERSION "0.0.1-alpha"
 
 #define GUARD_MODE_NONE          0   /* extension effectively disabled */
 #define GUARD_MODE_DISABLED      GUARD_MODE_NONE
 #define GUARD_MODE_LOG           1
 #define GUARD_MODE_BLOCK_ALL     2
 #define GUARD_MODE_BLOCK_PATTERN 3
+#define GUARD_MODE_INHERIT      (-1) /* policy does not override */
+
+/* Stringify PHP_MAJOR_VERSION / PHP_MINOR_VERSION into "8.1" form */
+#define GUARD_STR_HELPER(x) #x
+#define GUARD_STR(x)        GUARD_STR_HELPER(x)
+#define GUARD_PHP_MM        GUARD_STR(PHP_MAJOR_VERSION) "." GUARD_STR(PHP_MINOR_VERSION)
+
+#define GUARD_DEFAULT_RULES_FILE "/etc/php-guard/" GUARD_PHP_MM "/rules.conf"
+#define GUARD_DEFAULT_POLICY_DIR "/etc/php-guard/" GUARD_PHP_MM "/policy.d"
+#define GUARD_DEFAULT_LOG_FILE   "/var/log/php-" GUARD_PHP_MM "-guard.log"
 
 #ifdef ZTS
 # if PHP_VERSION_ID < 80000
 ZEND_TSRMLS_CACHE_DEFINE()
 # endif
 #endif
-
-#define GUARD_DEFAULT_RULES_FILE "/etc/php-guard/" PHP_VERSION "/rules.conf"
-#define GUARD_DEFAULT_LOG_FILE "/var/log/php-" PHP_VERSION "-guard.log"
 
 /* Mutex for protecting shared rule data in ZTS builds */
 #ifdef ZTS
@@ -129,13 +141,27 @@ typedef struct {
 static HashTable by_func_hash;
 static zend_bool by_func_hash_valid = 0;
 
+typedef struct {
+    char *path;              /* canonical absolute prefix, no trailing slash */
+    size_t path_len;
+    zend_long mode;
+    char *allow_log_file;    /* NULL means inherit; "" means explicitly unset */
+    char *source;            /* file basename, for diagnostics */
+} guard_dir_policy;
+
+static guard_dir_policy *guard_dir_policies = NULL;
+static int                guard_dir_policy_count = 0;
+
 #define GUARD_HASH_THRESHOLD 200
 
 ZEND_BEGIN_MODULE_GLOBALS(guard)
     char        *log_file;
     char        *allow_log_file;
     char        *rules_file;
+    char        *policy_dir;
     char        *whitelist_file;
+    char        *policy_owner;
+    char        *policy_group;
     zend_long    mode;
     zend_bool    backtrace;
     zend_string *request_id;
@@ -146,12 +172,15 @@ ZEND_DECLARE_MODULE_GLOBALS(guard)
 
 PHP_GINIT_FUNCTION(guard)
 {
-    guard_globals->log_file       = "/var/log/php-guard.log";
+    guard_globals->log_file       = GUARD_DEFAULT_LOG_FILE;
     guard_globals->allow_log_file = "";
     guard_globals->rules_file     = GUARD_DEFAULT_RULES_FILE;
+    guard_globals->policy_dir     = GUARD_DEFAULT_POLICY_DIR;
     guard_globals->whitelist_file = "";
-    guard_globals->mode           = GUARD_MODE_NONE;
+    guard_globals->mode           = GUARD_MODE_LOG;
     guard_globals->backtrace      = 0;
+    guard_globals->policy_owner   = "root";
+    guard_globals->policy_group   = "root";
     guard_globals->request_id     = NULL;
 }
 
@@ -159,19 +188,28 @@ PHP_GINIT_FUNCTION(guard)
 static PHP_INI_MH(OnUpdateMode);
 
 PHP_INI_BEGIN()
-    STD_PHP_INI_ENTRY("guard.log_file", "/var/log/php-guard.log",
+    STD_PHP_INI_ENTRY("guard.log_file", GUARD_DEFAULT_LOG_FILE,
                       PHP_INI_SYSTEM, OnUpdateString,
                       log_file, zend_guard_globals, guard_globals)
     STD_PHP_INI_ENTRY("guard.allow_log_file", "",
-                      PHP_INI_PERDIR, OnUpdateString,
+                      PHP_INI_SYSTEM, OnUpdateString,
                       allow_log_file, zend_guard_globals, guard_globals)
     STD_PHP_INI_ENTRY("guard.rules_file", GUARD_DEFAULT_RULES_FILE,
                       PHP_INI_SYSTEM, OnUpdateString,
                       rules_file, zend_guard_globals, guard_globals)
+    STD_PHP_INI_ENTRY("guard.policy_dir", GUARD_DEFAULT_POLICY_DIR,
+                      PHP_INI_SYSTEM, OnUpdateString,
+                      policy_dir, zend_guard_globals, guard_globals)
+    STD_PHP_INI_ENTRY("guard.policy_owner", "root",
+                      PHP_INI_SYSTEM, OnUpdateString,
+                      policy_owner, zend_guard_globals, guard_globals)
+    STD_PHP_INI_ENTRY("guard.policy_group", "root",
+                      PHP_INI_SYSTEM, OnUpdateString,
+                      policy_group, zend_guard_globals, guard_globals)
     STD_PHP_INI_ENTRY("guard.whitelist_file", "",
                       PHP_INI_SYSTEM, OnUpdateString,
                       whitelist_file, zend_guard_globals, guard_globals)
-    PHP_INI_ENTRY("guard.mode", "log", PHP_INI_PERDIR, OnUpdateMode)
+    PHP_INI_ENTRY("guard.mode", "log", PHP_INI_SYSTEM, OnUpdateMode)
     STD_PHP_INI_ENTRY("guard.backtrace", "0",
                       PHP_INI_SYSTEM, OnUpdateBool,
                       backtrace, zend_guard_globals, guard_globals)
@@ -188,11 +226,26 @@ static zend_string *guard_escape(const char *s, size_t len)
             case '\t': smart_str_appendl(&out, "\\t", 2); break;
             case '\\': smart_str_appendl(&out, "\\\\", 2); break;
             case '|':  smart_str_appendl(&out, "\\|", 2); break;
-            default:   smart_str_appendc(&out, c); break;
+            case '\0': smart_str_appendl(&out, "\\0", 2); break;
+            case '<': smart_str_appendl(&out, "\\x3c", 4); break;
+            case '>': smart_str_appendl(&out, "\\x3e", 4); break;
+            case '?': smart_str_appendl(&out, "\\x3f", 4); break;
+            default: smart_str_appendc(&out, c); break;
         }
     }
     smart_str_0(&out);
     return out.s ? out.s : ZSTR_EMPTY_ALLOC();
+}
+
+static zend_long guard_mode_from_string(const char *v)
+{
+    if (!v) {
+        return -1;
+    }
+    if (strcasecmp(v, "block_all") == 0)     return GUARD_MODE_BLOCK_ALL;
+    if (strcasecmp(v, "block_pattern") == 0) return GUARD_MODE_BLOCK_PATTERN;
+    if (strcasecmp(v, "log") == 0)           return GUARD_MODE_LOG;
+    return -1;
 }
 
 static void guard_free_rules(void)
@@ -221,12 +274,367 @@ static void guard_free_rules(void)
     }
 }
 
+/* Context object handed to the INI callback for one file. */
+typedef struct {
+    char *path;
+    zend_long mode;
+    char *allow_log_file;
+    int seen_path;
+    int seen_mode;
+    int seen_allow_log;
+} guard_ini_ctx;
+
+/* RAW scanner keeps surrounding double quotes; strip exactly one layer. */
+static char *guard_dup_unquoted(const char *val)
+{
+    size_t len = strlen(val);
+    if (len >= 2 && val[0] == '"' && val[len - 1] == '"') {
+        char *r = malloc(len - 1);
+        if (!r) {
+            return NULL;
+        }
+        memcpy(r, val + 1, len - 2);
+        r[len - 2] = '\0';
+        return r;
+    }
+    return strdup(val);
+}
+
+static void guard_ini_cb(zval *arg1, zval *arg2, zval *arg3,
+                         int type, void *arg)
+{
+    guard_ini_ctx *ctx = (guard_ini_ctx *)arg;
+
+    (void)arg3;
+
+    if (type != ZEND_INI_PARSER_ENTRY || !arg1) {
+        return;
+    }
+    if (arg2 == NULL) {          /* key without value: treat as empty */
+        ZVAL_EMPTY_STRING(arg2);
+    }
+    if (Z_TYPE_P(arg2) != IS_STRING) {
+        return;
+    }
+
+    const char *key = Z_STRVAL_P(arg1);
+    const char *val = Z_STRVAL_P(arg2);
+
+    if (strcmp(key, "path") == 0) {
+        free(ctx->path);
+        ctx->path = guard_dup_unquoted(val);
+        ctx->seen_path = 1;
+    } else if (strcmp(key, "guard.mode") == 0) {
+        zend_long m = guard_mode_from_string(val);
+        if (m < 0) {
+            php_error_docref(NULL, E_WARNING,
+                "guard: invalid guard.mode '%s' in dir policy, ignoring file",
+                val);
+            ctx->seen_mode = -1;
+            return;
+        }
+        ctx->mode = m;
+        ctx->seen_mode = 1;
+    } else if (strcmp(key, "guard.allow_log_file") == 0) {
+        free(ctx->allow_log_file);
+        ctx->allow_log_file = guard_dup_unquoted(val);
+        ctx->seen_allow_log = 1;
+    } else {
+        php_error_docref(NULL, E_WARNING,
+            "guard: unknown key '%s' in dir policy file", key);
+    }
+}
+
+/* PHP 8.6 converted PG(doc_root) from char* to zend_string*.
+ * Older versions still expose the raw char*. */
+static const char *guard_get_doc_root(void)
+{
+#if PHP_VERSION_ID >= 80600
+    zend_string *dr = PG(doc_root);
+    return (dr && ZSTR_LEN(dr) > 0) ? ZSTR_VAL(dr) : NULL;
+#else
+    return PG(doc_root);
+#endif
+}
+
+/* Canonicalise a directory path. Returns malloc'd string or NULL. */
+static char *guard_realpath_dir(const char *in)
+{
+    if (!in || in[0] != '/') {
+        return NULL;
+    }
+    char *rp = realpath(in, NULL);
+    if (!rp) {
+        return NULL;
+    }
+    size_t n = strlen(rp);
+    /* strip trailing slash unless root */
+    while (n > 1 && rp[n - 1] == '/') {
+        rp[--n] = '\0';
+    }
+    return rp;
+}
+
+static int guard_cmp_policy(const void *a, const void *b)
+{
+    const guard_dir_policy *pa = a;
+    const guard_dir_policy *pb = b;
+    /* longest prefix first, then lexically-later file first */
+    if (pa->path_len != pb->path_len) {
+        return pa->path_len < pb->path_len ? 1 : -1;
+    }
+    return strcmp(pb->source ? pb->source : "",
+                  pa->source ? pa->source : "");
+}
+
+/* Resolve an owner/group spec string to a numeric UID/GID.
+ *   "" or "*"  -> -1  (skip the check)
+ *   all digits -> numeric value
+ *   other      -> getpwnam() / getgrnam()
+ *   failure    -> -2  (fail closed: do not load any policy files) */
+static zend_long guard_resolve_owner(const char *spec)
+{
+    if (!spec || !*spec || strcmp(spec, "*") == 0) {
+        return -1;
+    }
+    zend_bool digits = 1;
+    for (const char *p = spec; *p; p++) {
+        if (*p < '0' || *p > '9') {
+            digits = 0;
+            break;
+        }
+    }
+    if (digits) {
+        return atoll(spec);
+    }
+    struct passwd *pw = getpwnam(spec);
+    if (!pw) {
+        return -2;
+    }
+    return (zend_long)pw->pw_uid;
+}
+
+static zend_long guard_resolve_group(const char *spec)
+{
+    if (!spec || !*spec || strcmp(spec, "*") == 0) {
+        return -1;
+    }
+    zend_bool digits = 1;
+    for (const char *p = spec; *p; p++) {
+        if (*p < '0' || *p > '9') {
+            digits = 0;
+            break;
+        }
+    }
+    if (digits) {
+        return atoll(spec);
+    }
+    struct group *gr = getgrnam(spec);
+    if (!gr) {
+        return -2;
+    }
+    return (zend_long)gr->gr_gid;
+}
+
+static void guard_load_dir_policies(const char *dir)
+{
+    if (!dir || !*dir) {
+        return;
+    }
+
+   zend_long want_uid = guard_resolve_owner(GUARD_G(policy_owner));
+   zend_long want_gid = guard_resolve_group(GUARD_G(policy_group));
+
+   if (want_uid == -2) {
+       php_error_docref(NULL, E_WARNING,
+           "guard: policy_owner '%s' cannot be resolved; aborting policy load",
+           GUARD_G(policy_owner) ? GUARD_G(policy_owner) : "(null)");
+       return;
+   }
+   if (want_gid == -2) {
+       php_error_docref(NULL, E_WARNING,
+           "guard: policy_group '%s' cannot be resolved; aborting policy load",
+           GUARD_G(policy_group) ? GUARD_G(policy_group) : "(null)");
+       return;
+   }
+
+    /* Reject policy_dir if it is inside DOCUMENT_ROOT. Use PG(doc_root)
+     * rather than SG(request_info).document_root: this function runs at
+     * MINIT, when SAPI request globals are not initialised. */
+    const char *docroot_ini = guard_get_doc_root();
+    if (docroot_ini && *docroot_ini) {
+        char *dr = guard_realpath_dir(docroot_ini);
+        char *pd = guard_realpath_dir(dir);
+        if (dr && pd) {
+            size_t dl = strlen(dr);
+            if (strncmp(pd, dr, dl) == 0 &&
+                (pd[dl] == '/' || pd[dl] == '\0')) {
+                php_error_docref(NULL, E_WARNING,
+                    "guard: policy_dir '%s' is inside DOCUMENT_ROOT; refusing",
+                    dir);
+                free(pd);
+                free(dr);
+                return;
+            }
+        }
+        free(dr);
+        free(pd);
+    }
+
+    DIR *dp = opendir(dir);
+    if (!dp) {
+        if (errno != ENOENT) {
+            php_error_docref(NULL, E_WARNING,
+                "guard: cannot open dir policy directory '%s': %s",
+                dir, strerror(errno));
+        }
+        return;
+    }
+
+    zend_string **files = NULL;
+    size_t file_cnt = 0;
+
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        const char *n = de->d_name;
+        if (n[0] == '.') {
+            continue;
+        }
+        size_t len = strlen(n);
+        if (len < 5 || strcmp(n + len - 5, ".conf") != 0) {
+            continue;
+        }
+        files = realloc(files, sizeof(*files) * (file_cnt + 1));
+        files[file_cnt++] = zend_string_init(n, len, 0);
+    }
+    closedir(dp);
+
+    for (size_t i = 1; i < file_cnt; i++) {
+        zend_string *cur = files[i];
+        size_t j = i;
+        while (j > 0 && strcmp(ZSTR_VAL(files[j - 1]), ZSTR_VAL(cur)) > 0) {
+            files[j] = files[j - 1];
+            j--;
+        }
+        files[j] = cur;
+    }
+
+    for (size_t i = 0; i < file_cnt; i++) {
+        char full[PATH_MAX];
+        snprintf(full, sizeof(full), "%s/%s", dir, ZSTR_VAL(files[i]));
+
+        struct stat st;
+        if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) {
+            php_error_docref(NULL, E_WARNING,
+                "guard: skipping non-regular policy entry '%s'", full);
+            continue;
+        }
+        if (want_uid >= 0 && (zend_long)st.st_uid != want_uid) {
+            php_error_docref(NULL, E_WARNING,
+                "guard: refusing policy file '%s': owner uid=%u, expected %ld",
+                full, (unsigned)st.st_uid, (long)want_uid);
+            continue;
+        }
+        if (want_gid >= 0 && (zend_long)st.st_gid != want_gid) {
+            php_error_docref(NULL, E_WARNING,
+                "guard: refusing policy file '%s': group gid=%u, expected %ld",
+                full, (unsigned)st.st_gid, (long)want_gid);
+            continue;
+        }
+        if (st.st_mode & S_IWOTH) {
+            php_error_docref(NULL, E_WARNING,
+                "guard: refusing policy file '%s': world-writable", full);
+           continue;
+        }
+        if (st.st_mode & (S_IWGRP | S_IWOTH)) {
+            php_error_docref(NULL, E_WARNING,
+                "guard: refusing policy file '%s': group/world-writable", full);
+            continue;
+        }
+
+        guard_ini_ctx ctx = {0};
+        zend_file_handle fh;
+        zend_stream_init_filename(&fh, full);
+        if (zend_parse_ini_file(&fh, 0, ZEND_INI_SCANNER_RAW,
+                                guard_ini_cb, &ctx) != SUCCESS) {
+            php_error_docref(NULL, E_WARNING,
+                "guard: failed to parse policy file '%s'", full);
+            free(ctx.path);
+            free(ctx.allow_log_file);
+            continue;
+        }
+
+        if (!ctx.seen_path || !ctx.path || ctx.path[0] != '/') {
+            php_error_docref(NULL, E_WARNING,
+                "guard: policy file '%s' missing absolute 'path' key", full);
+            free(ctx.path);
+            free(ctx.allow_log_file);
+            continue;
+        }
+        if (ctx.seen_mode == -1) {
+            free(ctx.path);
+            free(ctx.allow_log_file);
+            continue;
+        }
+
+        char *canon = guard_realpath_dir(ctx.path);
+        free(ctx.path);
+        if (!canon) {
+            php_error_docref(NULL, E_WARNING,
+                "guard: policy file '%s' path cannot be resolved", full);
+            free(ctx.allow_log_file);
+            continue;
+        }
+
+        if (docroot_ini && *docroot_ini) {
+            char *dr = guard_realpath_dir(docroot_ini);
+            if (dr) {
+                size_t dl = strlen(dr);
+                if (strncmp(canon, dr, dl) == 0 &&
+                    (canon[dl] == '/' || canon[dl] == '\0')) {
+                    php_error_docref(NULL, E_WARNING,
+                        "guard: policy path '%s' is inside DOCUMENT_ROOT",
+                        canon);
+                    free(canon);
+                    free(dr);
+                    free(ctx.allow_log_file);
+                    continue;
+                }
+                free(dr);
+            }
+        }
+
+        guard_dir_policy *pol = calloc(1, sizeof(*pol));
+        pol->path = canon;
+        pol->path_len = strlen(canon);
+        pol->mode = ctx.seen_mode ? ctx.mode : (zend_long)GUARD_MODE_INHERIT;
+        pol->allow_log_file = ctx.allow_log_file;
+        pol->source = strdup(ZSTR_VAL(files[i]));
+
+        guard_dir_policies = realloc(guard_dir_policies,
+            sizeof(*guard_dir_policies) * (guard_dir_policy_count + 1));
+        guard_dir_policies[guard_dir_policy_count++] = *pol;
+    }
+
+    for (size_t i = 0; i < file_cnt; i++) {
+        zend_string_release(files[i]);
+    }
+    free(files);
+
+    qsort(guard_dir_policies, guard_dir_policy_count,
+          sizeof(*guard_dir_policies), guard_cmp_policy);
+}
+
 static void guard_load_file(const char *path,
                                guard_rule **arr, int *cnt, int *cap)
 {
     if (!path || !*path) return;
     FILE *fp = fopen(path, "r");
-    if (!fp) return;
+    if (!fp) {
+        php_error_docref(NULL, E_WARNING,
+            "guard: cannot open '%s' for reading", path);
+        return;
+    }
 
     char line[4096];
     int lineno = 0;
@@ -289,6 +697,49 @@ static void guard_build_hash(void)
     by_func_hash_valid = 1;
 }
 
+static void guard_apply_dir_policy(void)
+{
+    const char *script = SG(request_info).path_translated;
+    if (!script || !*script || guard_dir_policy_count == 0) {
+        return;
+    }
+
+    char *resolved = realpath(script, NULL);
+    if (!resolved) {
+        return;
+    }
+
+    for (int i = 0; i < guard_dir_policy_count; i++) {
+        guard_dir_policy *p = &guard_dir_policies[i];
+        if (strncmp(resolved, p->path, p->path_len) == 0 &&
+            (resolved[p->path_len] == '/' ||
+             resolved[p->path_len] == '\0'))
+        {
+            if (p->mode != GUARD_MODE_INHERIT) {
+                GUARD_G(mode) = p->mode;
+            }
+            if (p->allow_log_file) {
+                GUARD_G(allow_log_file) = p->allow_log_file;
+            }
+            break;
+        }
+    }
+
+    free(resolved);
+}
+
+static void guard_free_dir_policies(void)
+{
+    for (int i = 0; i < guard_dir_policy_count; i++) {
+        free(guard_dir_policies[i].path);
+        free(guard_dir_policies[i].allow_log_file);
+        free(guard_dir_policies[i].source);
+    }
+    free(guard_dir_policies);
+    guard_dir_policies = NULL;
+    guard_dir_policy_count = 0;
+}
+
 static void guard_load_rules(void)
 {
     GUARD_LOCK();
@@ -327,6 +778,16 @@ static int guard_check_block(const char *func_name, const char *args_str,
     }
 
     GUARD_LOCK();
+
+    /* Fail closed: block_pattern with no usable rules must not allow. */
+    if (rules_count == 0) {
+        if (matched_rule) {
+            *matched_rule = "(no_rules)";
+        }
+        GUARD_UNLOCK();
+        return 1;
+    }
+
     if (guard_whitelist_allows(func_name, args_str)) {
         if (matched_rule) *matched_rule = "(whitelist)";
         GUARD_UNLOCK();
@@ -410,6 +871,35 @@ static void ensure_server_loaded(void)
     zend_string_release(k);
 }
 
+static FILE *guard_open_log(const char *path)
+{
+    if (!path || !*path || path[0] != '/') {
+        return NULL;
+    }
+
+    int flags = O_WRONLY | O_CREAT | O_APPEND;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+
+    int fd = open(path, flags, 0640);
+    if (fd < 0) {
+        return NULL;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return NULL;
+    }
+
+    FILE *fp = fdopen(fd, "a");
+    if (!fp) {
+        close(fd);
+    }
+    return fp;
+}
+
 static void guard_write_log(
     const char *path,
     const char *action,
@@ -481,7 +971,7 @@ static void guard_write_log(
     const char *reqid = (reqid_z && ZSTR_VAL(reqid_z)) ? ZSTR_VAL(reqid_z) : "-";
 
     pid_t pid = getpid();
-    FILE *fp = fopen(path, "a");
+    FILE *fp = guard_open_log(path);
     if (fp) {
         GUARD_LOG_LOCK();
         flock(fileno(fp), LOCK_EX);
@@ -757,17 +1247,27 @@ static const zend_function_entry guard_functions[] = {
 
 static PHP_INI_MH(OnUpdateMode)
 {
-    GUARD_G(mode) = GUARD_MODE_NONE;
-    if (new_value) {
-        const char *v = ZSTR_VAL(new_value);
-        if (strcasecmp(v, "block_all") == 0)
-            GUARD_G(mode) = GUARD_MODE_BLOCK_ALL;
-        else if (strcasecmp(v, "block_pattern") == 0)
-            GUARD_G(mode) = GUARD_MODE_BLOCK_PATTERN;
-        else if (strcasecmp(v, "log") == 0)
-            GUARD_G(mode) = GUARD_MODE_LOG;
+    if (!new_value || ZSTR_LEN(new_value) == 0) {
+        return SUCCESS;
     }
 
+    const char *v = ZSTR_VAL(new_value);
+    zend_long new_mode;
+
+    if (strcasecmp(v, "block_all") == 0) {
+        new_mode = GUARD_MODE_BLOCK_ALL;
+    } else if (strcasecmp(v, "block_pattern") == 0) {
+        new_mode = GUARD_MODE_BLOCK_PATTERN;
+    } else if (strcasecmp(v, "log") == 0) {
+        new_mode = GUARD_MODE_LOG;
+    } else {
+        php_error_docref(NULL, E_WARNING,
+            "guard.mode: invalid value '%s'; refusing to disable guard", v);
+        GUARD_G(mode) = GUARD_MODE_BLOCK_ALL;
+        return FAILURE;
+    }
+
+    GUARD_G(mode) = new_mode;
     return SUCCESS;
 }
 
@@ -775,6 +1275,7 @@ PHP_MINIT_FUNCTION(guard)
 {
     REGISTER_INI_ENTRIES();
     guard_load_rules();
+    guard_load_dir_policies(GUARD_G(policy_dir));
 
     const char *names[10] = {
         "exec","system","shell_exec","passthru","proc_open",
@@ -813,6 +1314,7 @@ PHP_MSHUTDOWN_FUNCTION(guard)
     }
     if (orig_compile_string) zend_compile_string = orig_compile_string;
     guard_free_rules();
+    guard_free_dir_policies();
     UNREGISTER_INI_ENTRIES();
     return SUCCESS;
 }
@@ -822,6 +1324,8 @@ PHP_RINIT_FUNCTION(guard)
 #if defined(ZTS) && PHP_VERSION_ID < 80000
     ZEND_TSRMLS_CACHE_UPDATE();
 #endif
+
+    guard_apply_dir_policy();
 
     /* request_id = pid-nanoseconds-counter (unique even under microsecond concurrency) */
     struct timespec ts;

@@ -3,6 +3,23 @@
 //   -d phpguard.mode=block_pattern
 //   -d phpguard.rules_file=<pattern rules>
 //   -d phpguard.whitelist_file=<whitelist>
+
+// Discover the paths the harness gave us via -d
+$rules_path     = ini_get('guard.rules_file');
+$whitelist_path = ini_get('guard.whitelist_file');
+
+if ($rules_path === '' || $rules_path === false) {
+    fwrite(STDERR, "test: guard.rules_file not set\n");
+    exit(2);
+}
+
+// Write the fixtures at run time
+file_put_contents($rules_path, "exec\techo-blocked\nsystem\t.*\n");
+file_put_contents($whitelist_path, "exec\techo-allowed\n");
+
+// Make the guard pick them up *now*
+guard_reload();
+
 $passed = 0; $failed = 0;
 function check(string $desc, bool $ok) {
     global $passed, $failed;

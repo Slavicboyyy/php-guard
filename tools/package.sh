@@ -61,6 +61,7 @@ rm -rf "$PKG_DIR"
 mkdir -p "$PKG_DIR/usr/lib/php/${EXT_DIR_NAME}"
 mkdir -p "$PKG_DIR/etc/php/${PHP_VER}/mods-available"
 mkdir -p "$PKG_DIR/etc/php-guard/${PHP_VER}"
+mkdir -p "$PKG_DIR/etc/php-guard/${PHP_VER}/policy.d"
 mkdir -p "$PKG_DIR/DEBIAN"
 
 cp "$SO_FILE"  "$PKG_DIR/usr/lib/php/${EXT_DIR_NAME}/${EXT_NAME}.so"

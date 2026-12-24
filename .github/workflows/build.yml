@@ -146,6 +146,14 @@ jobs:
                 tests/test_block_pattern.php
           RC_BP=$?
           
+          # ---- Policy directory (drop-in, owner/group checks) ----
+          run_with_gdb "Policy directory" \
+            php $EXT -d guard.mode=log \
+            -d guard.log_file=/tmp/php-guard-policy.log \
+            -d guard.rules_file= \
+            tests/test_policy.php
+          RC_POL=$?
+          
           # ---- Reload behaviour ----
           : > /tmp/php-guard-rules-reload.txt
           run_with_gdb "Reload behaviour" \
@@ -169,6 +177,7 @@ jobs:
                 tests/test_disabled_mode.php
           RC_DIS=$?
           
-          echo "=== Result: LOG=$RC_LOG BA=$RC_BA BP=$RC_BP RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS ==="
-          [ $RC_LOG -eq 0 ] && [ $RC_BA -eq 0 ] && [ $RC_BP -eq 0 ] && \
-            [ $RC_RL -eq 0 ] && [ $RC_NONE -eq 0 ] && [ $RC_DIS -eq 0 ]
+          echo "=== Result: LOG=$RC_LOG BA=$RC_BA BP=$RC_BP RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL ==="
+            [ $RC_LOG -eq 0 ] && [ $RC_BA -eq 0 ] && [ $RC_BP -eq 0 ] && \
+            [ $RC_RL -eq 0 ] && [ $RC_NONE -eq 0 ] && [ $RC_DIS -eq 0 ] && \
+            [ $RC_POL -eq 0 ]
