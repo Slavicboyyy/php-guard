@@ -1,5 +1,5 @@
-# Makefile — builds phpguard for all detected PHP versions and provides
-# install / uninstall / enable / disable / test targets.
+# Makefile — builds guard.so (php-guard) for all detected PHP versions and
+# provides install / uninstall / enable / disable / test targets.
 #
 # Supported PHP versions are those for which a matching phpizeX.Y binary
 # is found (e.g. /usr/bin/phpize8.7).  For each version the extension
@@ -14,8 +14,8 @@ MODS_AVAIL   := /etc/php/$(1)/mods-available
 CONF_D       := /etc/php/$(1)/$(2)/conf.d
 EXT_DIR      := $(shell php-config$(1) --extension-dir 2>/dev/null)
 
+# Keep build-* out of .PHONY so GNU Make matches the build-% pattern rule.
 .PHONY: all clean install uninstall enable disable test \
-        $(addprefix build-,$(PHP_VERSIONS)) \
         $(addprefix install-,$(PHP_VERSIONS)) \
         $(addprefix uninstall-,$(PHP_VERSIONS)) \
         $(addprefix enable-,$(PHP_VERSIONS)) \
@@ -25,18 +25,13 @@ EXT_DIR      := $(shell php-config$(1) --extension-dir 2>/dev/null)
 # Build
 # ----------------------------------------------------------------------
 all: $(addprefix build-,$(PHP_VERSIONS))
+	@if [ -z "$(PHP_VERSIONS)" ]; then \
+		echo "ERROR: no PHP versions detected (expected /usr/bin/phpizeX.Y)"; \
+		exit 1; \
+	fi
 
 build-%:
-	@if [ ! -x /usr/bin/phpize$* ]; then \
-		echo "SKIP: phpize$* not found"; exit 0; \
-	fi
-	@echo "=== Building PHP $* ==="
-	@rm -rf build/php$*
-	@mkdir -p build/php$*
-	@cp phpguard.c config.m4 build/php$*/
-	cd build/php$* && phpize$* && \
-	./configure --with-php-config=php-config$* --enable-guard && \
-	$(MAKE) -j$$(nproc)
+	bash ./build.sh "$*"
 
 clean:
 	rm -rf build
@@ -135,7 +130,7 @@ test: all
 		for t in tests/test_*.php; do \
 			if [ -f "$$t" ]; then \
 				echo "Running $$t"; \
-				$$php -d extension=build/php$$v/modules/$(EXT_NAME).so "$$t" || exit 1; \
+				$$php -d extension=build/php$$v/modules/guard.so "$$t" || exit 1; \
 			fi; \
 		done; \
 	done
