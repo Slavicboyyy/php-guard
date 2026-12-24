@@ -169,6 +169,11 @@ ZEND_BEGIN_MODULE_GLOBALS(guard)
     zend_long    mode;
     zend_bool    backtrace;
     zend_long    empty_rules_action;
+    zend_bool    allow_runtime_reload;
+    zend_long    max_log_lines_per_request;
+    zend_long    max_log_size;
+    zend_long    log_lines_this_request;
+    zend_bool    log_limit_reached;
     zend_string *request_id;
 ZEND_END_MODULE_GLOBALS(guard)
 
@@ -187,6 +192,11 @@ PHP_GINIT_FUNCTION(guard)
     guard_globals->backtrace      = 0;
     guard_globals->policy_owner   = "root";
     guard_globals->policy_group   = "root";
+    guard_globals->allow_runtime_reload = 0;
+    guard_globals->max_log_lines_per_request = 1000;
+    guard_globals->max_log_size = 104857600;   /* 100 MB */
+    guard_globals->log_lines_this_request = 0;
+    guard_globals->log_limit_reached = 0;
     guard_globals->request_id     = NULL;
 }
 
@@ -222,6 +232,15 @@ PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("guard.backtrace", "0",
                       PHP_INI_SYSTEM, OnUpdateBool,
                       backtrace, zend_guard_globals, guard_globals)
+    STD_PHP_INI_ENTRY("guard.allow_runtime_reload", "0",
+                      PHP_INI_SYSTEM, OnUpdateBool,
+                      allow_runtime_reload, zend_guard_globals, guard_globals)
+    STD_PHP_INI_ENTRY("guard.max_log_lines_per_request", "1000",
+                      PHP_INI_SYSTEM, OnUpdateLong,
+                      max_log_lines_per_request, zend_guard_globals, guard_globals)
+    STD_PHP_INI_ENTRY("guard.max_log_size", "104857600",
+                      PHP_INI_SYSTEM, OnUpdateLong,
+                      max_log_size, zend_guard_globals, guard_globals)
 PHP_INI_END()
 
 static zend_string *guard_escape(const char *s, size_t len)
@@ -921,6 +940,21 @@ static FILE *guard_open_log(const char *path)
         return NULL;
     }
 
+    if (GUARD_G(max_log_size) > 0 &&
+        st.st_size > (off_t)GUARD_G(max_log_size)) {
+        static zend_bool warned = 0;
+        if (!warned) {
+            php_error_docref(NULL, E_WARNING,
+                "guard: log file '%s' size %lld exceeds guard.max_log_size "
+                "(%lld); skipping writes until the file is rotated",
+                path, (long long)st.st_size,
+                (long long)GUARD_G(max_log_size));
+            warned = 1;
+        }
+        close(fd);
+        return NULL;
+    }
+
     FILE *fp = fdopen(fd, "a");
     if (!fp) {
         close(fd);
@@ -941,6 +975,23 @@ static void guard_write_log(
 {
     if (!path || !*path) {
         return;
+    }
+
+    const char *action_str = action;
+    const char *rule_str   = rule;
+
+    if (GUARD_G(max_log_lines_per_request) > 0) {
+        if (GUARD_G(log_lines_this_request) >=
+            GUARD_G(max_log_lines_per_request)) {
+            if (GUARD_G(log_limit_reached)) {
+                return;
+            }
+            GUARD_G(log_limit_reached) = 1;
+            action_str = "TRUNCATED";
+            rule_str   = "(log_line_limit)";
+        } else {
+            GUARD_G(log_lines_this_request)++;
+        }
     }
 
     ensure_server_loaded();
@@ -975,11 +1026,11 @@ static void guard_write_log(
     }
 
     zend_string *esc      = guard_escape(args_str, strlen(args_str));
-    zend_string *rule_esc = guard_escape(rule ? rule : "",
-                                            rule ? strlen(rule) : 0);
+    zend_string *rule_esc = guard_escape(rule_str ? rule_str : "",
+                                            rule_str ? strlen(rule_str) : 0);
 
     smart_str bt = {0};
-    if (GUARD_G(backtrace) && action && strcmp(action, "BLOCK") == 0) {
+    if (GUARD_G(backtrace) && action_str && strcmp(action_str, "BLOCK") == 0) {
         guard_format_backtrace(&bt);
         smart_str_0(&bt);
     }
@@ -1018,7 +1069,7 @@ static void guard_write_log(
             ZSTR_VAL(esc),
             file,
             line,
-            (action && *action) ? action : "-",
+            (action_str && *action_str) ? action_str : "-",
             ZSTR_VAL(rule_esc),
             (bt.s && ZSTR_VAL(bt.s)) ? ZSTR_VAL(bt.s) : ""
         );
@@ -1264,6 +1315,12 @@ ZEND_END_ARG_INFO()
 PHP_FUNCTION(guard_reload)
 {
     ZEND_PARSE_PARAMETERS_NONE();
+    if (!GUARD_G(allow_runtime_reload)) {
+        php_error_docref(NULL, E_WARNING,
+            "guard_reload(): runtime reload is disabled; set "
+            "guard.allow_runtime_reload=1 in php.ini or the FPM pool to enable");
+        RETURN_FALSE;
+    }
     guard_load_rules();
     RETURN_TRUE;
 }
@@ -1323,9 +1380,65 @@ static PHP_INI_MH(OnUpdateEmptyRulesAction)
     return SUCCESS;
 }
 
+static void guard_check_uncovered_sinks(void)
+{
+    /* FFI: only dangerous in a web request when ffi.enable=true.
+     * "preload" restricts FFI to preloaded files; "0" disables it. */
+    if (zend_hash_str_exists(&module_registry, "ffi", sizeof("ffi") - 1)) {
+        const char *ffi_enable = zend_ini_string(
+            "ffi.enable", sizeof("ffi.enable") - 1, 0);
+        if (ffi_enable && strcasecmp(ffi_enable, "true") == 0) {
+            php_error_docref(NULL, E_WARNING,
+                "guard: FFI is loaded with ffi.enable=true; FFI::cdef() can "
+                "bypass php-guard hooks. Set ffi.enable=preload or 0.");
+        }
+    }
+
+    /* imap_open() is a known RCE vector (CVE-2018-19518) and is not
+     * reachable through the existing hooks. The startup hook table now
+     * includes imap_open, but the warning still matters if the extension
+     * was not found at MINIT or the hook failed to install. */
+    if (zend_hash_str_exists(&module_registry, "imap", sizeof("imap") - 1)) {
+        php_error_docref(NULL, E_WARNING,
+            "guard: imap extension is loaded; imap_open() is a known RCE "
+            "vector. Ensure that applications validate the "
+            "mailbox parameter.");
+    }
+
+    /* mailparse() itself is a parser, but any mail-parsing extension that
+     * forks sendmail is part of the same LD_PRELOAD attack surface. Warn
+     * so the operator knows it is present. */
+    if (zend_hash_str_exists(&module_registry, "mailparse",
+                             sizeof("mailparse") - 1)) {
+        php_error_docref(NULL, E_WARNING,
+            "guard: mailparse extension is loaded; review its use of "
+            "mail()/sendmail and the LD_PRELOAD surface.");
+    }
+
+    if (GUARD_G(mode) != GUARD_MODE_BLOCK_PATTERN) {
+        return;
+    }
+
+    if (GUARD_G(empty_rules_action) != GUARD_EMPTY_RULES_ALLOW) {
+        return;
+    }
+
+    if (rules_count > 0) {
+        return;
+    }
+
+    php_error_docref(NULL, E_WARNING,
+        "guard: block_pattern mode with empty_rules_action=allow and no "
+        "usable rules loaded from '%s'; all hooked calls will be allowed. "
+        "Set guard.empty_rules_action=block for fail-closed behavior, or "
+        "install a valid rules file.",
+        GUARD_G(rules_file) ? GUARD_G(rules_file) : "(null)");
+}
+
 PHP_MINIT_FUNCTION(guard)
 {
     REGISTER_INI_ENTRIES();
+    guard_check_uncovered_sinks();
     guard_load_rules();
     guard_load_dir_policies(GUARD_G(policy_dir));
 
@@ -1378,6 +1491,9 @@ PHP_RINIT_FUNCTION(guard)
 #endif
 
     guard_apply_dir_policy();
+
+    GUARD_G(log_lines_this_request) = 0;
+    GUARD_G(log_limit_reached) = 0;
 
     /* request_id = pid-nanoseconds-counter (unique even under microsecond concurrency) */
     struct timespec ts;
