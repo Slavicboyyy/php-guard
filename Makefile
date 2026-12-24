@@ -21,11 +21,12 @@ EXT_DIR      := $(shell php-config$(1) --extension-dir 2>/dev/null)
 # ----------------------------------------------------------------------
 # Build
 # ----------------------------------------------------------------------
+ifeq ($(strip $(PHP_VERSIONS)),)
+all install uninstall enable disable:
+	@echo "ERROR: PHP_VERSIONS is empty; no PHP versions detected (expected /usr/bin/phpizeX.Y)" >&2; exit 1
+endif
+
 all: $(addprefix build-,$(PHP_VERSIONS))
-	@if [ -z "$(PHP_VERSIONS)" ]; then \
-		echo "ERROR: no PHP versions detected (expected /usr/bin/phpizeX.Y)"; \
-		exit 1; \
-	fi
 
 FORCE:
 
