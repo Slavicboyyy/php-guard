@@ -266,7 +266,37 @@ jobs:
                 tests/test_default_rules.php
           RC_DEF=$?
 
-          echo "=== Result: LOG=$RC_LOG BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF ==="
+          # ---- Rules ownership ----
+          # The workflow sets file ownership (via sudo) so the PHP process
+          # itself runs as `runner` and gdb can attach for crash detection.
+          # The test does NOT chown — it just verifies accept vs refuse.
+
+          OWNER_FILE=/tmp/php-guard-owner-rules.txt
+          : > "$OWNER_FILE"
+          chmod 0644 "$OWNER_FILE"
+
+          # Matching owner: file owned by runner, guard expects runner uid.
+          run_with_gdb "Rules ownership (matching owner)" \
+            env GUARD_OWNER_TEST_EXPECT=allowed \
+            php $EXT -d guard.mode=block_pattern \
+                -d guard.policy_owner=$UID_ -d guard.policy_group=$GID_ \
+                -d guard.rules_file="$OWNER_FILE" \
+                -d guard.log_file=/tmp/php-guard-owner-match.log \
+                tests/test_rules_ownership.php
+          RC_OWNM=$?
+
+          # Wrong owner: chown file to nobody, guard still expects runner uid.
+          sudo chown 65534:65534 "$OWNER_FILE"
+          run_with_gdb "Rules ownership (wrong owner)" \
+            env GUARD_OWNER_TEST_EXPECT=blocked \
+            php $EXT -d guard.mode=block_pattern \
+                -d guard.policy_owner=$UID_ -d guard.policy_group=$GID_ \
+                -d guard.rules_file="$OWNER_FILE" \
+                -d guard.log_file=/tmp/php-guard-owner-wrong.log \
+                tests/test_rules_ownership.php
+          RC_OWNW=$?
+
+          echo "=== Result: LOG=$RC_LOG BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ==="
           [ $RC_LOG   -eq 0 ] && \
           [ $RC_BA    -eq 0 ] && \
           [ $RC_BP    -eq 0 ] && \
@@ -277,39 +307,7 @@ jobs:
           [ $RC_POL   -eq 0 ] && \
           [ $RC_SYM   -eq 0 ] && \
           [ $RC_ESC   -eq 0 ] && \
-          [ $RC_DEF   -eq 0 ]
-
-  ownership-test:
-    runs-on: ubuntu-latest
-    needs: build
-    steps:
-      - uses: actions/checkout@v4
-      - uses: shivammathur/setup-php@v2
-        with:
-          php-version: '8.3'
-          extensions: posix
-          coverage: none
-          tools: phpize
-      - run: |
-          phpize && ./configure --enable-guard && make -j"$(nproc)"
-      - name: Ownership check (root)
-        run: |
-          set -e
-          : > /tmp/php-guard-owner-rules.txt
-          sudo chown 0:0 /tmp/php-guard-owner-rules.txt
-          sudo chmod 0644 /tmp/php-guard-owner-rules.txt
-          EXT="-d extension=./modules/guard.so"
-          # Expect accepted (matching owner)
-          GUARD_OWNER_TEST_EXPECT=blocked \
-            php $EXT -d guard.mode=block_pattern \
-                -d guard.policy_owner=0 -d guard.policy_group=0 \
-                -d guard.rules_file=/tmp/php-guard-owner-rules.txt \
-                -d guard.log_file=/tmp/php-guard-owner.log \
-                tests/test_rules_ownership.php
-          # Expect refused (mismatch)
-          GUARD_OWNER_TEST_EXPECT=blocked \
-            sudo php $EXT -d guard.mode=block_pattern \
-                -d guard.policy_owner=0 -d guard.policy_group=0 \
-                -d guard.rules_file=/tmp/php-guard-owner-rules.txt \
-                -d guard.log_file=/tmp/php-guard-owner.log \
-                tests/test_rules_ownership.php           
+          [ $RC_DEF   -eq 0 ] && \
+          [ $RC_OWNM  -eq 0 ] && \
+          [ $RC_OWNW  -eq 0 ]
+      
