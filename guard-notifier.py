@@ -3,6 +3,61 @@
 import os, sys, json, time, queue, signal, threading, subprocess
 import urllib.request, urllib.error
 from dataclasses import dataclass
+import re
+from urllib.parse import urlsplit
+
+EXFIL_GUARD = os.environ.get("NOTIFIER_EXFIL_GUARD", "1") != "0"
+INCLUDE_ARGS = os.environ.get("NOTIFIER_INCLUDE_ARGS", "0") == "1"
+INCLUDE_BACKTRACE = os.environ.get("NOTIFIER_INCLUDE_BACKTRACE", "0") == "1"
+INCLUDE_URI_QUERY = os.environ.get("NOTIFIER_INCLUDE_URI_QUERY", "0") == "1"
+
+ARG_MAX = int(os.environ.get("NOTIFIER_ARG_MAX", "80"))
+BT_MAX = int(os.environ.get("NOTIFIER_BT_MAX", "160"))
+
+ALLOWED_WEBHOOK_HOSTS = {
+    h.strip().lower()
+    for h in os.environ.get(
+        "NOTIFIER_ALLOWED_WEBHOOK_HOSTS",
+        "qyapi.weixin.qq.com"
+    ).split(",")
+    if h.strip()
+}
+
+_SECRET_RE = re.compile(
+    r"(?i)((?:password|passwd|pwd|secret|token|api[_-]?key|"
+    r"authorization|bearer|session|cookie)\s*[:=]\s*)([^\s&;,'\"<>]+)"
+)
+
+def redact_secrets(s: str) -> str:
+    return _SECRET_RE.sub(r"\1***", s)
+
+def validate_webhook_url(name: str, url: str) -> None:
+    if not url:
+        return
+    p = urlsplit(url)
+    if p.scheme != "https" or p.username or p.password:
+        raise SystemExit(
+            f"FATAL: {name} must be an https URL without credentials"
+        )
+    if p.hostname not in ALLOWED_WEBHOOK_HOSTS:
+        raise SystemExit(
+            f"FATAL: {name} host {p.hostname!r} is not in "
+            f"NOTIFIER_ALLOWED_WEBHOOK_HOSTS"
+        )
+
+validate_webhook_url("WECOM_URL_BLOCK", WECOM_URL_BLOCK)
+validate_webhook_url("WECOM_URL_ALLOW", WECOM_URL_ALLOW)
+validate_webhook_url("WECOM_URL_LOG", WECOM_URL_LOG)
+
+def safe_uri(uri: str) -> str:
+    if not EXFIL_GUARD:
+        return uri
+    p = urlsplit(uri)
+    path = p.path or "/"
+    if not INCLUDE_URI_QUERY or not p.query:
+        return path
+    return path + "?" + redact_secrets(p.query)
+
 
 WECOM_URL_BLOCK  = os.environ.get("WECOM_URL_BLOCK", "")
 WECOM_URL_ALLOW  = os.environ.get("WECOM_URL_ALLOW", "")
@@ -75,12 +130,18 @@ def format_batch(events):
     for e, cnt in events:
         icon = {"BLOCK": "🛑", "ALLOW": "✅", "LOG": "📝"}.get(e.action, "•")
         lines.append(f"\n{icon} **{e.action}** `{e.func}` from `{e.ip}` × {cnt}")
-        lines.append(f"> `{e.method} {e.uri}`")
-        lines.append(f"> args: `{e.args[:140]}`")
+        lines.append(f"> `{e.method} {safe_uri(e.uri)}`")
+
+        if (not EXFIL_GUARD) or INCLUDE_ARGS:
+            arg = redact_secrets(e.args) if EXFIL_GUARD else e.args
+            lines.append(f"> args: `{truncate(arg, ARG_MAX)}`")
+
         if e.rule:
             lines.append(f"> rule: `{e.rule[:140]}`")
-        if e.backtrace:
-            lines.append(f"> bt: `{e.backtrace[:200]}`")
+
+        if (not EXFIL_GUARD) or INCLUDE_BACKTRACE:
+            bt = redact_secrets(e.backtrace) if EXFIL_GUARD else e.backtrace
+            lines.append(f"> bt: `{truncate(bt, BT_MAX)}`")
         lines.append(f"> @ `{e.file}:{e.line}` | pid={e.pid} rid={e.rid}")
     return truncate("\n".join(lines), MAX_CONTENT)
 
