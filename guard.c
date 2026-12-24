@@ -817,8 +817,7 @@ static void guard_load_dir_policies(const char *dir)
     }    
 
     for (size_t i = 0; i < file_cnt; i++) {
-        char full[PATH_MAX];
-        snprintf(full, sizeof(full), "%s/%s", dir, ZSTR_VAL(files[i]));
+        const char *name = ZSTR_VAL(files[i]);
 
          int fd;
          struct stat st;
@@ -831,7 +830,7 @@ static void guard_load_dir_policies(const char *dir)
          close(fd);
          if (parse_ret != SUCCESS) {
             php_error_docref(NULL, E_WARNING,
-                "guard: failed to parse policy file '%s'", full);
+                "guard: failed to parse policy file '%s'", name);
             free(ctx.path);
             free(ctx.allow_log_file);
             continue;
@@ -839,7 +838,7 @@ static void guard_load_dir_policies(const char *dir)
 
         if (!ctx.seen_path || !ctx.path || ctx.path[0] != '/') {
             php_error_docref(NULL, E_WARNING,
-                "guard: policy file '%s' missing absolute 'path' key", full);
+                "guard: policy file '%s' missing absolute 'path' key", name);
             free(ctx.path);
             free(ctx.allow_log_file);
             continue;
@@ -854,7 +853,7 @@ static void guard_load_dir_policies(const char *dir)
         free(ctx.path);
         if (!canon) {
             php_error_docref(NULL, E_WARNING,
-                "guard: policy file '%s' path cannot be resolved", full);
+                "guard: policy file '%s' path cannot be resolved", name);
             free(ctx.allow_log_file);
             continue;
         }
