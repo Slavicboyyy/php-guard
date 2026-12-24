@@ -1,4 +1,4 @@
-name: Build php-guard on multiple PHP versions
+name: Test php-guard on multiple PHP versions
 
 on:
   push:
@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
+  test:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -267,15 +267,12 @@ jobs:
           RC_DEF=$?
 
           # ---- Rules ownership ----
-          # The workflow sets file ownership (via sudo) so the PHP process
-          # itself runs as `runner` and gdb can attach for crash detection.
-          # The test does NOT chown — it just verifies accept vs refuse.
-
           OWNER_FILE=/tmp/php-guard-owner-rules.txt
-          : > "$OWNER_FILE"
+          printf 'exec\t.*\n' > "$OWNER_FILE"
           chmod 0644 "$OWNER_FILE"
 
           # Matching owner: file owned by runner, guard expects runner uid.
+          # exec("echo x") matches ".*" → exception says 'blocked by rule .*'.
           run_with_gdb "Rules ownership (matching owner)" \
             env GUARD_OWNER_TEST_EXPECT=allowed \
             php $EXT -d guard.mode=block_pattern \
@@ -286,6 +283,8 @@ jobs:
           RC_OWNM=$?
 
           # Wrong owner: chown file to nobody, guard still expects runner uid.
+          # Rules refused → 0 rules → (no_rules) fallback → same exception
+          # path, different rule name.
           sudo chown 65534:65534 "$OWNER_FILE"
           run_with_gdb "Rules ownership (wrong owner)" \
             env GUARD_OWNER_TEST_EXPECT=blocked \

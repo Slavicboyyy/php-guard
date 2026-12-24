@@ -22,8 +22,8 @@ if (!extension_loaded('guard')) {
 $expect     = getenv('GUARD_OWNER_TEST_EXPECT');
 $rules_path = ini_get('guard.rules_file');
 
-if (!$rules_path || !is_readable($rules_path)) {
-    echo "FAIL: rules file not readable at " . var_export($rules_path, true) . "\n";
+if (!$rules_path || !is_readable($rules_path) || filesize($rules_path) === 0) {
+    echo "FAIL: rules file empty or unreadable at " . var_export($rules_path, true) . "\n";
     exit(1);
 }
 
