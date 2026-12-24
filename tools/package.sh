@@ -1,7 +1,31 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ $# -ne 1 ]] || [[ ! $1 =~ ^[0-9]+\.[0-9]+$ ]]; then
+    printf 'Error: expected exactly one PHP version argument in X.Y format\n' >&2
+    exit 1
+fi
 PHP_VER="$1"
+
+if ! command -v php-config >/dev/null 2>&1; then
+    printf 'Error: php-config not found in PATH\n' >&2
+    exit 1
+fi
+
+if ! php_config_ver="$(php-config --version)"; then
+    printf 'Error: php-config --version failed\n' >&2
+    exit 1
+fi
+
+if [[ ! $php_config_ver =~ ^([0-9]+\.[0-9]+)\.[0-9]+([A-Za-z.+~-][0-9A-Za-z.+~-]*)?$ ]]; then
+    printf 'Error: unparseable php-config --version output: %s\n' "$php_config_ver" >&2
+    exit 1
+fi
+
+if [[ ${BASH_REMATCH[1]} != "$PHP_VER" ]]; then
+    printf 'Error: php-config --version (%s) does not match requested PHP %s\n' "$php_config_ver" "$PHP_VER" >&2
+    exit 1
+fi
 EXT_NAME="guard"
 SO_FILE="modules/${EXT_NAME}.so"
 INI_FILE="packaging/${EXT_NAME}.ini"   # adjust if you kept debian/guard.ini
