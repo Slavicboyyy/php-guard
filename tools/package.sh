@@ -7,6 +7,12 @@ SO_FILE="modules/${EXT_NAME}.so"
 INI_FILE="packaging/${EXT_NAME}.ini"   # adjust if you kept debian/guard.ini
 RULES_FILE="packaging/rules.conf"
 
+# Always run from checkout root (parent of tools/)
+SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd -P)"
+REPO_ROOT="$(CDPATH='' cd -- "${SCRIPT_DIR}/.." && pwd -P)"
+cd -- "$REPO_ROOT"
+
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
@@ -44,12 +50,25 @@ ARCH="$(dpkg --print-architecture)"
 # ---------------------------------------------------------------------------
 # Build
 # ---------------------------------------------------------------------------
-EXT_DIR="$(php-config --extension-dir)"
+PHP_CONFIG="$(type -P php-config)"
+[[ "$PHP_CONFIG" == /* ]] || PHP_CONFIG="$PWD/$PHP_CONFIG"
+PHPIZE="$(type -P phpize)"
+[[ "$PHPIZE" == /* ]] || PHPIZE="$PWD/$PHPIZE"
+
+EXT_DIR="$("$PHP_CONFIG" --extension-dir)"
 EXT_DIR_NAME="$(basename "$EXT_DIR")"
 
-phpize
-./configure --with-php-config="$(command -v php-config)"
-make -j"$(nproc)"
+mkdir -p build
+BUILD_DIR="$(mktemp -d "build/${EXT_NAME}.XXXXXX")"
+trap 'rm -rf -- "$BUILD_DIR"' EXIT
+
+cp guard.c config.m4 "$BUILD_DIR/"
+(
+  cd "$BUILD_DIR"
+  "$PHPIZE"
+  ./configure --with-php-config="$PHP_CONFIG" --enable-guard
+  make -j"$(nproc)"
+)
 
 # ---------------------------------------------------------------------------
 # Package tree
@@ -64,7 +83,7 @@ mkdir -p "$PKG_DIR/etc/php-guard/${PHP_VER}"
 mkdir -p "$PKG_DIR/etc/php-guard/${PHP_VER}/policy.d"
 mkdir -p "$PKG_DIR/DEBIAN"
 
-cp "$SO_FILE"  "$PKG_DIR/usr/lib/php/${EXT_DIR_NAME}/${EXT_NAME}.so"
+cp "${BUILD_DIR}/${SO_FILE}"  "$PKG_DIR/usr/lib/php/${EXT_DIR_NAME}/${EXT_NAME}.so"
 cp "$INI_FILE" "$PKG_DIR/etc/php/${PHP_VER}/mods-available/${EXT_NAME}.ini"
 cp "$RULES_FILE" "$PKG_DIR/etc/php-guard/${PHP_VER}/rules.conf"
 
