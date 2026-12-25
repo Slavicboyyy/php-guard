@@ -7,6 +7,12 @@ SO_FILE="modules/${EXT_NAME}.so"
 INI_FILE="packaging/${EXT_NAME}.ini"   # adjust if you kept debian/guard.ini
 RULES_FILE="packaging/rules.conf"
 
+# Always run from checkout root (parent of tools/)
+SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd -P)"
+REPO_ROOT="$(CDPATH='' cd -- "${SCRIPT_DIR}/.." && pwd -P)"
+cd -- "$REPO_ROOT"
+
 # ---------------------------------------------------------------------------
 # Version
 # ---------------------------------------------------------------------------
