@@ -130,13 +130,28 @@ disable-%: FORCE
 test: all
 	@for v in $(PHP_VERSIONS); do \
 		echo "=== Testing PHP $$v ==="; \
-		php=$$(php-config$$v --php-binary 2>/dev/null || echo "php$$v"); \
+		mod="$$(pwd)/build/php$$v/modules/$(MODULE)"; \
+		if [ ! -f "$$mod" ]; then \
+			echo "Missing module: $$mod" >&2; \
+			exit 1; \
+		fi; \
+		php=$$(php-config$$v --php-binary 2>/dev/null) || php=php$$v; \
+		"$$php" -n -d extension="$$mod" -r 'exit(extension_loaded("guard") ? 0 : 1);' || { \
+			echo "Failed to load extension guard from $$mod" >&2; \
+			exit 1; \
+		}; \
+		found=0; \
 		for t in tests/test_*.php; do \
 			if [ -f "$$t" ]; then \
+				found=1; \
 				echo "Running $$t"; \
-				$$php -d extension=build/php$$v/modules/$(MODULE) "$$t" || exit 1; \
+				"$$php" -d extension="$$mod" "$$t" || exit 1; \
 			fi; \
 		done; \
+		if [ "$$found" -eq 0 ]; then \
+			echo "No test files found matching tests/test_*.php" >&2; \
+			exit 1; \
+		fi; \
 	done
 
 # ----------------------------------------------------------------------
