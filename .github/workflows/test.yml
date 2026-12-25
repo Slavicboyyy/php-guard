@@ -344,14 +344,55 @@ jobs:
           [ $RC_ALLOW  -eq 0 ] && \
           [ $RC_BYPASS -eq 0 ]
 
-      - name: Memory check (valgrind)
-        if: matrix.php == '8.3'
+      - name: Memory check (valgrind, guard-only leaks)
         run: |
-          : > /tmp/php-guard-rules-valgrind.txt
-          valgrind --error-exitcode=42 --leak-check=full \
+          # Populate the rules file so guard_load_file() actually runs its
+          # getline() loop.  An empty file means getline returns -1 on the
+          # first call and the loop body never executes — the getline-leak
+          # fix you want to regression-test wouldn't be exercised.
+          printf 'exec\t^never-matches$\n*\tZZZ\n' \
+            > /tmp/php-guard-rules-valgrind.txt
+
+          # Do NOT pass --error-exitcode: PHP and its extensions leak at
+          # startup (imap, xdebug, ...).  We only fail on leaks whose
+          # call stack includes a guard_* function.
+          USE_ZEND_ALLOC=0 valgrind \
+            --leak-check=full \
+            --show-leak-kinds=definite,indirect \
+            --num-callers=30 \
+            --log-file=/tmp/valgrind.log \
             php -d extension=./modules/guard.so \
                 -d guard.mode=block_pattern \
+                -d guard.policy_owner='*' \
+                -d guard.policy_group='*' \
                 -d guard.rules_file=/tmp/php-guard-rules-valgrind.txt \
                 -d guard.allow_runtime_reload=1 \
                 -r 'guard_reload(); guard_reload(); guard_reload(); echo "ok\n";' \
-            2>&1 | tail -60
+            >/dev/null 2>&1 || true
+
+          python3 - /tmp/valgrind.log <<'PY'
+          import sys, re
+
+          log = open(sys.argv[1]).read()
+
+          # Valgrind separates each leak record with a "N bytes in M blocks
+          # are definitely/indirectly lost" header.  Split on those headers
+          # so we can look at one leak's full stack at a time.
+          records = re.split(
+              r'(?=\d[\d,]* \([\d,]+ direct, [\d,]+ indirect\) bytes '
+              r'in \d+ blocks are (?:definitely|indirectly) lost)',
+              log)
+
+          bad = [r for r in records if 'guard_' in r]
+
+          if bad:
+              for r in bad:
+                  print(r[:4000])
+              print(f"FAIL: {len(bad)} leak record(s) mention guard_",
+                    file=sys.stderr)
+              sys.exit(1)
+
+          total = sum(
+              1 for r in records if 'definitely lost' in r or 'indirectly lost' in r)
+          print(f"OK: {total} leak record(s), none attributed to guard_")
+          PY
