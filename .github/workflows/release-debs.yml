@@ -35,7 +35,7 @@ jobs:
           - '8.7'
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build dependencies (container rows)
         if: matrix.container != ''
@@ -67,7 +67,7 @@ jobs:
           UBUNTU_RELEASE: ${{ matrix.os == 'ubuntu-22.04' && '22.04' || matrix.os == 'ubuntu-24.04' && '24.04' || matrix.os == 'ubuntu-26.04' && '26.04' || '' }}
         run: |
           make clean
-          bash tools/package.sh ${{ matrix.php }}
+          bash tools/package.sh --source ${{ matrix.php }}
           ls -l pkg/
 
       - name: Upload artifact
