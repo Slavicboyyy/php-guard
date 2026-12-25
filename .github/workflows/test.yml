@@ -346,16 +346,12 @@ jobs:
 
       - name: Memory check (valgrind, guard-only leaks)
         run: |
-          # Populate the rules file so guard_load_file() actually runs its
-          # getline() loop.  An empty file means getline returns -1 on the
-          # first call and the loop body never executes — the getline-leak
-          # fix you want to regression-test wouldn't be exercised.
+          # Populate rules so getline() loop body actually runs (empty file
+          # -> getline returns -1 -> loop skipped -> free(line) never
+          # exercised).
           printf 'exec\t^never-matches$\n*\tZZZ\n' \
             > /tmp/php-guard-rules-valgrind.txt
 
-          # Do NOT pass --error-exitcode: PHP and its extensions leak at
-          # startup (imap, xdebug, ...).  We only fail on leaks whose
-          # call stack includes a guard_* function.
           USE_ZEND_ALLOC=0 valgrind \
             --leak-check=full \
             --show-leak-kinds=definite,indirect \
@@ -373,26 +369,51 @@ jobs:
           python3 - /tmp/valgrind.log <<'PY'
           import sys, re
 
-          log = open(sys.argv[1]).read()
+          header_re = re.compile(
+              r'^==\d+==\s+\d[\d,]*\s+bytes?\s+in\s+\d[\d,]*\s+blocks?\s+'
+              r'(?:are|is)\s+(?:definitely|indirectly)\s+lost\s+in\s+loss\s+record'
+          )
+          # Frame line for a function defined in guard.c.  All symbols in
+          # guard.c are named guard_* or hook_*; an inlined guard_ helper
+          # still shows up under its guard_ caller.
+          frame_re = re.compile(
+              r'^==\d+==\s+(?:at|by)\s+0x[0-9A-Fa-f]+:\s+'
+              r'(?:guard_|hook_)\w+\s*\('
+          )
 
-          # Valgrind separates each leak record with a "N bytes in M blocks
-          # are definitely/indirectly lost" header.  Split on those headers
-          # so we can look at one leak's full stack at a time.
-          records = re.split(
-              r'(?=\d[\d,]* \([\d,]+ direct, [\d,]+ indirect\) bytes '
-              r'in \d+ blocks are (?:definitely|indirectly) lost)',
-              log)
+          bad = []
+          current = []
+          in_record = False
+          is_bad = False
+          total_records = 0
 
-          bad = [r for r in records if 'guard_' in r]
+          for line in open(sys.argv[1]):
+              if header_re.match(line):
+                  if in_record:
+                      total_records += 1
+                      if is_bad:
+                          bad.append(''.join(current))
+                  current = [line]
+                  in_record = True
+                  is_bad = False
+              elif in_record:
+                  current.append(line)
+                  if frame_re.match(line):
+                      is_bad = True
+              # lines before the first leak record (HEAP SUMMARY, Command:)
+              # are ignored
+
+          if in_record:
+              total_records += 1
+              if is_bad:
+                  bad.append(''.join(current))
 
           if bad:
-              for r in bad:
-                  print(r[:4000])
-              print(f"FAIL: {len(bad)} leak record(s) mention guard_",
+              for rec in bad:
+                  print(rec, end='')
+              print(f"FAIL: {len(bad)} leak record(s) attributed to guard_",
                     file=sys.stderr)
               sys.exit(1)
 
-          total = sum(
-              1 for r in records if 'definitely lost' in r or 'indirectly lost' in r)
-          print(f"OK: {total} leak record(s), none attributed to guard_")
+          print(f"OK: {total_records} leak record(s), none from guard_")
           PY
