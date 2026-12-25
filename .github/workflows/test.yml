@@ -88,7 +88,7 @@ jobs:
           make -j"$(nproc)"
           test -f modules/guard.so
 
-      - name: PHP syntax check (all versions)
+      - name: PHP tests syntax check (all versions)
         run: |
           set -e
           for f in tests/*.php; do

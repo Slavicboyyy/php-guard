@@ -63,7 +63,7 @@ The extension is regularly tested against PHP 8.6 (GA) and 8.7 (git master).
 - Log file size cap (`guard.max_log_size`, default 104857600 = 100 MiB); writes are skipped with a single warning until the file is rotated.
 - `guard_reload()` gated by `guard.allow_runtime_reload` (default `0`).
 - Startup warnings when `ffi.enable=true`, or when `imap` / `mailparse` extensions are loaded (uncovered sinks — see Known Limitations).
-- `guard.empty_rules_action` (`allow` / `block` / `log`) controls behaviour when no usable rules are loaded.
+- `guard.empty_rules_action` (`allow` / `block` / `log`) controls behaviour when no usable rules are loaded (**default `block`** — fail-closed).
 - Optional separate allow-log file.
 - Automatic rules reload when the rules or whitelist file mtime changes (checked in RINIT).
 - Fast path for small rule sets; hash index when ≥ 200 rules.
@@ -158,13 +158,13 @@ guard.policy_owner=root
 guard.policy_group=root
 guard.mode=log
 guard.backtrace=0
-guard.empty_rules_action=allow
+guard.empty_rules_action=block
 guard.allow_runtime_reload=0
 guard.max_log_lines_per_request=1000
 guard.max_log_size=104857600
 ```
 
-All settings are `PHP_INI_SYSTEM` (including `guard.mode`). Directory-specific overrides are handled by policy files.
+All settings are `PHP_INI_SYSTEM` (including `guard.mode`). Directory-specific overrides are handled by policy files, not `.user.ini`.
 
 Default values:
 
@@ -174,7 +174,7 @@ Default values:
 - `guard.policy_owner` / `guard.policy_group` → `root`
 - `guard.mode` → `log`
 - `guard.backtrace` → `0`
-- `guard.empty_rules_action` → `allow`
+- `guard.empty_rules_action` → `block`
 - `guard.allow_runtime_reload` → `0` (disabled)
 - `guard.max_log_lines_per_request` → `1000`
 - `guard.max_log_size` → `104857600` (100 MiB)
@@ -183,11 +183,11 @@ Default values:
 
 | Value   | Behaviour                                     | Recommended for                                    |
 |---------|-----------------------------------------------|----------------------------------------------------|
-| `allow` | Allow the call (default, legacy)              | Compatibility with the original behaviour only    |
-| `block` | Block the call with rule `(no_rules)`         | **Production** `block_pattern` deployments        |
+| `allow` | Allow the call (legacy)                       | Compatibility only; not recommended for production |
+| `block` | Block the call with rule `(no_rules)`         | **Default and recommended for production**        |
 | `log`   | Log the call with rule `(no_rules)` and allow | Staged rollout — observe empty-ruleset frequency  |
 
-For a new production deployment that must rely on `block_pattern`, set `guard.empty_rules_action = block`. The default `allow` exists only for backward compatibility.
+The default is now **`block`** (fail-closed). This is the recommended setting for any production `block_pattern` deployment.
 
 `guard.allow_runtime_reload` — if `1`, the userland `guard_reload()` function reloads rules and whitelist on demand. If `0` (default), `guard_reload()` emits a warning and returns `false` without touching the rules. Leave at `0` unless you have a concrete deployment reason to expose runtime reloads — the rules file is on the trusted-computing-base path.
 
@@ -207,6 +207,7 @@ guard.allow_log_file=/var/log/php-guard-uploads.log
 
 - Longest matching path prefix wins.
 - Policies are loaded only at MINIT (changes require a PHP-FPM / Apache reload).
+- Policy files are opened with `O_CLOEXEC` and `O_NOFOLLOW` (refuses to load if `O_NOFOLLOW` is unavailable on the platform).
 - Ownership is checked against `guard.policy_owner` and `guard.policy_group` (default `root:root`). Unresolvable owner/group or a policy directory inside `DOCUMENT_ROOT` aborts policy loading.
 - `path` must be an absolute prefix (no trailing slash after canonicalization).
 
@@ -293,7 +294,7 @@ If the rule catches the decoded/executed string, you get block. If it does not (
 
 3. **Use `block_pattern` only where `block_all` cannot be used** — typically a shared application directory where the application legitimately calls some `exec()` (e.g. a PDF renderer). In that case, treat `block_pattern` as a heuristic and document to operators that it is best-effort.
 
-4. **Set `guard.empty_rules_action = block` in production `block_pattern` pools.** If the rules file is missing, unreadable, or all rules fail to compile, the default `allow` silently disables protection. `block` is the safe choice.
+4. **The default `guard.empty_rules_action = block` is already fail-closed.** Keep it for production `block_pattern` pools. If the rules file is missing, unreadable, or all rules fail to compile, the extension blocks instead of silently allowing.
 
 5. **Do not expose `guard_reload()` in production.** The directive `guard.allow_runtime_reload` defaults to `0` — leave it. A userland caller who can invoke `guard_reload()` can trigger file reads and mutex acquisition in a hot loop. The rules file is on the trusted computing base; there is no reason to let userland force a reload.
 
@@ -387,7 +388,7 @@ Rules match against the stringified representation of arguments, not the real va
 
 ### Failed regexes are silently ignored
 
-If `regcomp()` fails on a rule line, a warning is emitted and the rule is ignored. If every rule in the file fails to compile, `rules_count` becomes 0 and the `guard.empty_rules_action` policy applies. In `block_pattern` with `empty_rules_action=allow`, this silently disables blocking. **Set `empty_rules_action=block` in production.**
+If `regcomp()` fails on a rule line, a warning is emitted and the rule is ignored. If every rule in the file fails to compile, `rules_count` becomes 0 and the `guard.empty_rules_action` policy applies. With the default `empty_rules_action=block`, this fails closed (blocks). The legacy `allow` value would silently disable blocking.
 
 ### Auto-reload timing
 
