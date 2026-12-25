@@ -97,7 +97,7 @@ From `tools/package.sh`:
 
 Depends on `php<version>-common`. Provides the virtual package `php-guard`.
 
-The packaged `rules.conf` is an example. It is loaded from `/etc/php-guard/<version>/rules.conf`. By default `guard.empty_rules_action=allow` — set it to `block` for production `block_pattern` deployments. The rules file is part of the trusted computing base: it must not be writable by the PHP worker user.
+The packaged `rules.conf` is an example. It is loaded from `/etc/php-guard/<version>/rules.conf`. By default `guard.empty_rules_action=block` (fail-closed) — this is the recommended setting for production `block_pattern` deployments. The rules file is part of the trusted computing base: it must not be writable by the PHP worker user.
 
 After installation, restart PHP-FPM. If you plan to use directory policies, create the policy directory:
 

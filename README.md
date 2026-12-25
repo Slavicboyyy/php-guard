@@ -3,19 +3,19 @@
 **php-guard** is a PHP extension that hooks a set of dangerous functions and `eval()`, logs every call, and can optionally block them according to configurable POSIX Extended Regular Expression rules.  
 It supports PHP 7.0 through 8.7 (including the current git master).
 
-**Version:** 0.0.1-alpha (first release)
+**Current version:** 0.0.1-alpha (first release)
 
 ## Features
 
 - Hooks dangerous functions: `exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`, `putenv`, `dl`, `assert`, and `eval()`.
-- Three operating modes: `log` (log only), `block_all` (block every hooked call), and `block_pattern` (block calls whose arguments match a rule, with optional whitelist override).
-- Directory policies via `/etc/php-guard/<version>/policy.d/` (INI-style files that override mode and allow-log per path prefix).
-- Per-request log line cap (`guard.max_log_lines_per_request`, default 1000); after the cap, one `TRUNCATED` line per request is emitted and further lines are suppressed.
-- Log file size cap (`guard.max_log_size`, default 104857600 = 100 MiB); writes are skipped and a single warning is emitted until the file is rotated.
-- `guard_reload()` is gated behind `guard.allow_runtime_reload` (default `0`) so userland code cannot trigger a reload unless the administrator enabled it.
-- Startup warnings when `ffi` is loaded with `ffi.enable=true`, or when `imap` or `mailparse` is present (these are known bypass surfaces the hook list does not cover).
-- `guard.empty_rules_action` controls behaviour when no usable rules are loaded (`allow` / `block` / `log`; default `allow` for compatibility, recommend `block` in production).
-- Separate allow-log file (optional).
+- Operating modes: `log`, `block_all` (unconditionally blocks before any regex — the only bypass-resistant mode), `block_pattern`, plus explicit `none`/`disabled`.
+- Secure directory policy system (`guard.policy_dir`) for per-path overrides (longest prefix match; loaded at MINIT with ownership checks and `O_NOFOLLOW`).
+- Configurable behaviour when no usable rules exist in `block_pattern` mode (`guard.empty_rules_action`, **default `block`** — fail-closed).
+- Per-request log line cap (`guard.max_log_lines_per_request`, default 1000) with a single `TRUNCATED` line.
+- Log file size cap (`guard.max_log_size`, default 100 MiB); skips writes with a warning until rotated.
+- `guard_reload()` gated behind `guard.allow_runtime_reload` (default `0`).
+- Startup warnings for uncovered sinks (`ffi.enable=true`, `imap`, `mailparse`).
+- Optional separate allow-log file.
 - Automatic rules reload when the rules or whitelist file mtime changes (checked in RINIT).
 - Thread-safe rule access on ZTS builds.
 - Optional WeCom (WeChat Work) webhook notifier with deduplication, batching, and rate-limit handling.
@@ -35,7 +35,8 @@ Choose the one that suits you:
 
 The documentation covers:
 
-- Configuration directives (`php.ini` and directory policies)
+- Configuration directives (`php.ini`)
+- Secure directory policies
 - Rules and whitelist file format
 - Log format
 - Building and installing (single-version and multi-version)
@@ -46,28 +47,18 @@ The documentation covers:
 
 ## Security Model
 
-**php-guard is a detection and friction layer, not a sandbox.** It intercepts a fixed list of internal functions and `eval()`, logs every call, and can block some of them. It is **not** a replacement for `disable_functions`, `open_basedir`, or a WAF, and it does not attempt to prevent code execution through paths it does not hook.
+**php-guard is a detection and friction layer, not a sandbox.** It intercepts a fixed list of internal functions and `eval()`, logs every call, and can block some of them. It is **not** a replacement for `disable_functions`, `open_basedir`, or a WAF.
 
-For directories that must not execute shell commands or `eval()` at all, the recommended pattern is:
+Recommended posture:
 
-1. **A drop-in policy with `guard.mode = block_all`.** `block_all` blocks unconditionally before any regex is evaluated, so it is not bypassable by argument obfuscation. This is the correct mode for upload directories and any path where the application does not legitimately need `exec`/`system`/`eval`.
-2. **Pair it with `disable_functions` in the FPM pool or Apache config.** `disable_functions` runs at the interpreter level before the guard hook is reached. For functions that should never exist in a given pool, this is the correct mechanism — the regex layer is not.
-3. **Use `block_pattern` only as a heuristic** for shared application directories where some `exec()` calls are legitimate. Regex rules over stringified arguments are trivially bypassable via string concatenation, `base64_decode()`, `chr()`, shell quoting, or `eval` of constructed code.
+1. Use **directory policies with `guard.mode=block_all`** for any path that does not legitimately need shell execution or `eval()` (uploads, user-writable directories, generated code). `block_all` is the only mode that is not bypassable by argument obfuscation.
+2. Pair with `disable_functions` in the FPM pool or Apache config for functions that must never exist.
+3. Treat `block_pattern` as a best-effort heuristic only. Regex rules on stringified arguments are trivially bypassable.
+4. The default `guard.empty_rules_action=block` is already fail-closed — keep it for production `block_pattern` deployments.
+5. Leave `guard.allow_runtime_reload=0`.
+6. Treat rules files and `policy.d` as trusted computing base (not writable by the PHP worker).
 
-### Uncovered execution paths
-
-The following are known execution sinks that php-guard does **not** hook. Operators must treat them as out of scope and cover them with `disable_functions`, extension disabling, or `php.ini` policy:
-
-- `mail()`, `mb_send_mail()`, `error_log()` (they can trigger `LD_PRELOAD`-style attacks through `sendmail_path`)
-- `imap_open()` (CVE-2018-19518 style RCE)
-- `FFI` — `FFI::cdef()` is usable from a web request only when `ffi.enable=true`. The default `preload` blocks it. The extension emits a startup warning if `ffi.enable` is `true`.
-- `ReflectionFunction` — not an execution sink on its own; a reflection API
-- `create_function()` — PHP 7.x only, removed in PHP 8.0
-- `include` / `require` of an attacker-controlled file — outside the extension's scope
-
-**A denylist of hooked functions cannot be complete.** The extension does not claim otherwise. See the full documentation for the complete list.
-
-Full guidance: [English documentation](docs/php-guard-documentation-en.md#security-considerations).
+Known uncovered execution sinks include `mail()`, `mb_send_mail()`, `error_log()`, `imap_open()`, `FFI` (when `ffi.enable=true`), and `include`/`require` of attacker-controlled files. See the full documentation for details.
 
 ## Quick Start
 
@@ -103,7 +94,7 @@ The package is named `phpX.Y-guard` (e.g. `php8.6-guard`) and provides the virtu
 It installs `guard.so`, enables the extension via `phpenmod`, and places a default `rules.conf` under `/etc/php-guard/<version>/`.
 
 See the full documentation for verification steps, directory policies, and configuration.  
-The default `guard.mode=log` is safe to deploy; set `guard.empty_rules_action=block` if you rely on `block_pattern` (recommended default for production). See [Security Model](#security-model) and the docs for details.
+The default `guard.mode=log` is safe to deploy. For production `block_pattern` the default `empty_rules_action=block` is already fail-closed.
 
 ### Build from source (alternative)
 
@@ -133,7 +124,7 @@ echo "extension=guard.so" | sudo tee /etc/php/8.6/mods-available/guard.ini
 sudo phpenmod -v 8.6 guard
 ```
 
-4. **Configure** `guard.mode` and the rule/whitelist file paths as needed.  
+4. **Configure** `guard.mode`, rules, and (optionally) directory policies as needed.  
 For full configuration examples and explanations, see the documentation linked above.
 
 ## Repository Contents
