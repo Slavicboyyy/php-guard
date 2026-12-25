@@ -56,8 +56,8 @@ function is_blocked(callable $fn) {
 check('exec("echo hi") is allowed',
     !is_blocked(function() { exec("echo hi"); }));
 
-check('exec("echo"."hi") is allowed (concatenation resolves before hook)',
-    !is_blocked(function() { exec("echo" . "hi"); }));
+check('exec("echo "."hi") is allowed (concatenation resolves before hook)',
+    !is_blocked(function() { exec("echo " . "hi"); }));
 
 check('exec(base64_decode("ZWNobyBoaQ==")) is allowed (decode before hook)',
     !is_blocked(function() { exec(base64_decode("ZWNobyBoaQ==")); }));

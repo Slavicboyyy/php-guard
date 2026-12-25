@@ -1,12 +1,10 @@
 <?php
 // Documents block_pattern's real limits with concrete payloads.
 //
-// The rule set used here is:
-//   *    cat                  (word "cat" anywhere in the arg)
-//   *    [;&|`$()<>]          (shell metacharacters)
-//
-// Tests assert on the guard's exception message so the failure mode is
-// visible: 'blocked by rule cat' vs 'blocked by rule ...' vs no throw.
+// Only the * cat rule is installed, so the ANSI-C bypass is visible.
+// A metachar rule like [;&|`$()<>] would catch the payload via its '$',
+// which is precisely what this test must NOT have in place for the
+// ANSI-C case to actually demonstrate a bypass.
 //
 // Preconditions:
 //   -d guard.mode=block_pattern
@@ -26,10 +24,7 @@ if (!$rules_path) {
     exit(1);
 }
 
-file_put_contents($rules_path,
-    "*\tcat\n" .
-    "*\t[;&|`\$()<>]\n"
-);
+file_put_contents($rules_path, "*\tcat\n");
 guard_reload();
 
 $passed = 0;
@@ -84,6 +79,7 @@ check('base64_decode to "cat /dev/null" still caught by * cat rule',
 // Guard sees the literal $'c\x61t' /dev/null.  Normalizer only handles
 // quote stripping and backslash/octal/hex escapes; it does not treat
 // $'...' as ANSI-C quoting.  Bash later decodes $'c\x61t' -> cat.
+// With only the * cat rule installed, no rule fires.
 
 list($t, $r) = try_exec("\$'c\\x61t' /dev/null",
     function() { exec("\$'c\\x61t' /dev/null"); });
@@ -91,9 +87,8 @@ check('ANSI-C quoting $\\\'c\\\\x61t\\\' /dev/null BYPASSES * cat rule',
     !$t);
 
 // ---- Bypass: rule weakness — metachar rule does not cover plain cmd ----
-// exec("cat /dev/null") contains no metacharacter; only the * cat rule
-// is supposed to catch it.  If the operator removes * cat (or adds a
-// whitelist entry for the metachar rule) this runs.
+// Demonstrate that a metachar-only rule cannot catch cat /dev/null on its
+// own, so the * cat rule is load-bearing.
 
 file_put_contents($rules_path, "*\t[;&|`\$()<>]\n");
 guard_reload();
