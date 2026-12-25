@@ -148,7 +148,7 @@ guard.policy_owner=root
 guard.policy_group=root
 guard.mode=log
 guard.backtrace=0
-guard.empty_rules_action=allow
+guard.empty_rules_action=block
 guard.allow_runtime_reload=0
 guard.max_log_lines_per_request=1000
 guard.max_log_size=104857600
@@ -162,7 +162,7 @@ guard.max_log_size=104857600
 - `guard.allow_runtime_reload` → `0`（禁用）
 - `guard.max_log_lines_per_request` → `1000`
 - `guard.max_log_size` → `104857600`（100 MiB）
-- `guard.empty_rules_action` → `allow`
+- `guard.empty_rules_action` → `block`
 
 | 值      | 行为                                          | 推荐用于                                             |
 |---------|-----------------------------------------------|------------------------------------------------------|
