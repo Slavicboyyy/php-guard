@@ -11,17 +11,22 @@ detect_versions() {
 
 build_for() {
     local ver="$1"
-    local phpize="phpize${ver}"
-    local phpconfig="php-config${ver}"
+    local phpize="${2:-phpize${ver}}"
+    local phpconfig="${3:-php-config${ver}}"
 
-    if ! command -v "$phpize" >/dev/null 2>&1; then
+    if ! type -P "$phpize" >/dev/null 2>&1; then
         echo "SKIP: $phpize not found" >&2
         return 1
     fi
-    if ! command -v "$phpconfig" >/dev/null 2>&1; then
+    if ! type -P "$phpconfig" >/dev/null 2>&1; then
         echo "SKIP: $phpconfig not found" >&2
         return 1
     fi
+
+    phpize="$(type -P "$phpize")"
+    [[ "$phpize" == /* ]] || phpize="${PWD}/${phpize}"
+    phpconfig="$(type -P "$phpconfig")"
+    [[ "$phpconfig" == /* ]] || phpconfig="${PWD}/${phpconfig}"
 
     local bdir="${BUILD_ROOT}/php${ver}"
     echo "=== Building for PHP ${ver} ==="
@@ -53,10 +58,27 @@ main() {
         local versions
         versions="$(detect_versions)"
         if [[ -z "$versions" ]]; then
-            echo "No phpize found in /usr/bin/ — install php-dev packages" >&2
-            exit 1
+            local missing=""
+            type -P phpize >/dev/null 2>&1 || missing="phpize"
+            type -P php-config >/dev/null 2>&1 || missing="${missing:+${missing} }php-config"
+            if [[ -n "$missing" ]]; then
+                echo "No versioned phpize found in /usr/bin/ and missing ${missing} on PATH — install php-dev packages" >&2
+                exit 1
+            fi
+            local raw_ver ver
+            if ! raw_ver="$(command php-config --version)"; then
+                echo "ERROR: failed to query version from php-config --version" >&2
+                exit 1
+            fi
+            if [[ ! "$raw_ver" =~ ^([0-9]+\.[0-9]+)(\.[0-9]+[^[:space:]]*)?$ ]]; then
+                echo "ERROR: malformed PHP version from php-config --version: '${raw_ver}'" >&2
+                exit 1
+            fi
+            ver="${BASH_REMATCH[1]}"
+            build_for "$ver" "phpize" "php-config"
+        else
+            for v in $versions; do build_for "$v"; done
         fi
-        for v in $versions; do build_for "$v"; done
     fi
 }
 
