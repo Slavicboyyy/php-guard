@@ -36,13 +36,13 @@ guard_reload();
 
 $passed = 0;
 $failed = 0;
-function check(string $desc, bool $ok): void {
+function check(string $desc, bool $ok) {
     global $passed, $failed;
     if ($ok) { echo "PASS: $desc\n"; $passed++; }
     else     { echo "FAIL: $desc\n"; $failed++; }
 }
 
-function is_blocked(callable $fn): bool {
+function is_blocked(callable $fn) {
     ob_start();
     $blocked = false;
     try { $fn(); }
