@@ -982,6 +982,7 @@ static void guard_load_file(const char *path,
                 lineno, path, func, pat);
         }
     }
+    if(line) free(line);
     fclose(fp);
 }
 
@@ -1801,6 +1802,12 @@ static void guard_check_uncovered_sinks(void)
 
     if (GUARD_G(mode) != GUARD_MODE_BLOCK_PATTERN) {
         return;
+    }
+
+    if (GUARD_G(mode) == GUARD_MODE_BLOCK_PATTERN) {
+        php_error_docref(NULL, E_NOTICE,
+            "guard: block_pattern is a best-effort denylist; "
+            "use block_all + whitelist for enforced policy");
     }
 
     if (GUARD_G(empty_rules_action) != GUARD_EMPTY_RULES_ALLOW) {

@@ -44,6 +44,14 @@ _SECRET_RE = re.compile(
 def redact_secrets(s: str) -> str:
     return _SECRET_RE.sub(r"\1***", s)
 
+def safe_uri(uri: str) -> str:
+    if not EXFIL_GUARD:
+        return uri
+    p = urlsplit(uri)
+    if not INCLUDE_URI_QUERY or not p.query:
+        return p.path or "/"
+    return (p.path or "/") + "?" + redact_secrets(p.query)
+
 def validate_webhook_url(name: str, url: str) -> None:
     if not url:
         return

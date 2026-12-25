@@ -31,7 +31,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y php${{ matrix.php }}-dev || sudo apt-get install -y php-dev
-          sudo apt-get install -y gdb
+          sudo apt-get install -y gdb valgrind
 
       - name: Lint default rules file
         run: |
@@ -294,8 +294,33 @@ jobs:
                 -d guard.log_file=/tmp/php-guard-owner-wrong.log \
                 tests/test_rules_ownership.php
           RC_OWNW=$?
+          
+          # ---- Allowlist invariant (block_all + whitelist) ----
+          : > /tmp/php-guard-rules-allowlist-wl.txt
 
-          echo "=== Result: LOG=$RC_LOG BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ==="
+          run_with_gdb "Allowlist invariant" \
+            php $EXT -d guard.mode=block_all \
+                $OWN \
+                -d guard.allow_runtime_reload=1 \
+                -d guard.rules_file= \
+                -d guard.whitelist_file=/tmp/php-guard-rules-allowlist-wl.txt \
+                -d guard.log_file=/tmp/php-guard-allowlist.log \
+                tests/test_allowlist_invariant.php
+          RC_ALLOW=$?
+
+          # ---- block_pattern known-bypass documentation ----
+          : > /tmp/php-guard-rules-bypass.txt
+
+          run_with_gdb "block_pattern bypass documentation" \
+            php $EXT -d guard.mode=block_pattern \
+                $OWN \
+                -d guard.allow_runtime_reload=1 \
+                -d guard.rules_file=/tmp/php-guard-rules-bypass.txt \
+                -d guard.log_file=/tmp/php-guard-bypass.log \
+                tests/test_block_pattern_bypass.php
+          RC_BYPASS=$?
+
+          echo "=== Result: LOG=$RC_LOG BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ALLOW=$RC_ALLOW BYPASS=$RC_BYPASS ==="
           [ $RC_LOG   -eq 0 ] && \
           [ $RC_BA    -eq 0 ] && \
           [ $RC_BP    -eq 0 ] && \
@@ -308,5 +333,18 @@ jobs:
           [ $RC_ESC   -eq 0 ] && \
           [ $RC_DEF   -eq 0 ] && \
           [ $RC_OWNM  -eq 0 ] && \
-          [ $RC_OWNW  -eq 0 ]
-      
+          [ $RC_OWNW  -eq 0 ] && \
+          [ $RC_ALLOW  -eq 0 ] && \
+          [ $RC_BYPASS -eq 0 ]
+
+      - name: Memory check (valgrind)
+        if: matrix.php == '8.3'
+        run: |
+          : > /tmp/php-guard-rules-valgrind.txt
+          valgrind --error-exitcode=42 --leak-check=full \
+            php -d extension=./modules/guard.so \
+                -d guard.mode=block_pattern \
+                -d guard.rules_file=/tmp/php-guard-rules-valgrind.txt \
+                -d guard.allow_runtime_reload=1 \
+                -r 'guard_reload(); guard_reload(); guard_reload(); echo "ok\n";' \
+            2>&1 | tail -60
