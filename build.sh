@@ -51,6 +51,14 @@ build_for() {
 }
 
 main() {
+    local v
+    for v in "$@"; do
+        if [[ ! "$v" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: invalid PHP version '${v}' (expected major.minor, e.g. 8.3)" >&2
+            return 2
+        fi
+    done
+
     mkdir -p "$BUILD_ROOT"
     if [[ $# -gt 0 ]]; then
         for v in "$@"; do build_for "$v"; done
