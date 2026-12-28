@@ -3,23 +3,25 @@
 **php-guard** is a PHP extension that hooks a set of dangerous functions and `eval()`, logs every call, and can optionally block them according to configurable POSIX Extended Regular Expression rules.  
 It supports PHP 7.0 through 8.7 (including the current git master).
 
-**Current version:** 0.0.1-alpha (first release)
+**Current version:** 0.0.2-alpha
 
 ## Features
 
 - Hooks dangerous functions: `exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`, `putenv`, `dl`, `assert`, and `eval()`.
 - Operating modes: `log`, `block_all` (unconditionally blocks before any regex — the only bypass-resistant mode), `block_pattern`, plus explicit `none`/`disabled`.
 - Secure directory policy system (`guard.policy_dir`) for per-path overrides (longest prefix match; loaded at MINIT with ownership checks and `O_NOFOLLOW`).
-- Extended rule syntax (rules and whitelist): optional `field=pattern` conditions after the function and argument pattern. Supported fields: `file`, `backtrace_file`, `header`, `header.<Name>`, `user_agent`. Glob wildcards (`*`) and quoted values supported. Conditions are ANDed. Backward compatible with the classic two-token format.
+- **Extended rule / whitelist syntax**: optional `field=pattern` conditions after the function and argument pattern. Supported fields: `file`, `backtrace_file`, `header`, `header.<Name>`, `user_agent`. Glob wildcards (`*`) and quoted values supported. Conditions are ANDed. Fully backward compatible with classic two-token rules.
 - Configurable behaviour when no usable rules exist in `block_pattern` mode (`guard.empty_rules_action`, **default `block`** — fail-closed).
 - Per-request log line cap (`guard.max_log_lines_per_request`, default 1000) with a single `TRUNCATED` line.
 - Log file size cap (`guard.max_log_size`, default 100 MiB); skips writes with a warning until rotated.
+- **Argument length cap** (`guard.max_arg_length`, default 64 KiB) — bounds the string used for regex matching and logging.
+- CLI context in logs: `[cli:user=…,script=…,parent=…]` for `cli`/`phpdbg` SAPIs.
 - `guard_reload()` gated behind `guard.allow_runtime_reload` (default `0`).
 - Startup warnings for uncovered sinks (`ffi.enable=true`, `imap`, `mailparse`).
 - Optional separate allow-log file.
 - Automatic rules reload when the rules or whitelist file mtime changes (checked in RINIT).
 - Thread-safe rule access on ZTS builds.
-- Optional WeCom (WeChat Work) webhook notifier with deduplication, batching, and rate-limit handling.
+- Optional WeCom (WeChat Work) webhook notifier with deduplication, batching, rate-limit handling, and source labelling (`src: …`).
 
 ## Supported PHP Versions
 
@@ -38,8 +40,8 @@ The documentation covers:
 
 - Configuration directives (`php.ini`)
 - Secure directory policies
-- Rules and whitelist file format
-- Log format
+- Rules and whitelist file format (classic + field conditions)
+- Log format (including CLI context)
 - Building and installing (single-version and multi-version)
 - APT repository installation
 - Performance considerations
@@ -57,7 +59,7 @@ Recommended posture:
 3. Treat `block_pattern` as a best-effort heuristic only. Regex rules on stringified arguments are trivially bypassable.
 4. The default `guard.empty_rules_action=block` is already fail-closed — keep it for production `block_pattern` deployments.
 5. Leave `guard.allow_runtime_reload=0`.
-6. Treat rules files and `policy.d` as trusted computing base (not writable by the PHP worker).
+6. Treat rules files, whitelist, and `policy.d` as trusted computing base (not writable by the PHP worker).
 
 Known uncovered execution sinks include `mail()`, `mb_send_mail()`, `error_log()`, `imap_open()`, `FFI` (when `ffi.enable=true`), and `include`/`require` of attacker-controlled files. See the full documentation for details.
 
@@ -126,7 +128,7 @@ sudo phpenmod -v 8.6 guard
 ```
 
 4. **Configure** `guard.mode`, rules, and (optionally) directory policies as needed.  
-For full configuration examples and explanations, see the documentation linked above.
+   For full configuration examples and explanations, see the documentation linked above.
 
 ## Repository Contents
 
@@ -137,7 +139,7 @@ For full configuration examples and explanations, see the documentation linked a
 * `guard-notifier.py` – WeCom notifier daemon
 * `notifier.env.example` – example environment file for the notifier
 * `docs/` – detailed documentation in English, Polish, and Chinese
-* `packaging/` – packaging templates (`guard.ini`, `rules.conf`, etc.)
+* `packaging/` – packaging templates (`guard.ini`, `rules.conf`, `whitelist.conf`, `logrotate.conf`, etc.)
 
 ## Support the project
 

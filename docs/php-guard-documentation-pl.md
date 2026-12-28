@@ -1,6 +1,6 @@
 # php-guard — Moduł ochronny PHP
 
-**Wersja 0.0.1-alpha** (pierwsze wydanie)  
+**Wersja 0.0.2-alpha**
 **Autor:** Wieslaw Golec (wieslawgolec@crazysales.com.au)  
 **Repozytorium:** https://github.com/wieslawgolec/php-guard  
 **Repozytorium APT:** https://github.com/wieslawgolec/php-guard-apt  

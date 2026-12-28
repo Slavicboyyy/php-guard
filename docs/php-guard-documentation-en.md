@@ -1,6 +1,6 @@
 # php-guard — PHP Security Guard Extension
 
-**Version 0.0.1-alpha** (first release)  
+**Version 0.0.2** 
 **Author:** Wieslaw Golec (wieslawgolec@crazysales.com.au)  
 **Repository:** https://github.com/wieslawgolec/php-guard  
 **APT repository:** https://github.com/wieslawgolec/php-guard-apt  

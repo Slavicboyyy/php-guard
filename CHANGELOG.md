@@ -3,32 +3,41 @@
 All notable changes to php-guard are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.0.2-alpha] - 2026-12-28
 
 ### Added
 
 - Extended rule and whitelist syntax with optional `field=pattern` conditions
   (ANDed). Supported fields: `file`, `backtrace_file`, `header`,
-  `header.<Name>`, `user_agent`. Glob wildcards (`*`) and quoted values
-  are supported. Classic two-token rules remain fully backward compatible.
-- Quote-aware lexer for rule lines (supports spaces, escapes, and comments).
+  `header.<Name>`, `user_agent`. Glob wildcards (`*`) via `fnmatch` (no
+  `FNM_PATHNAME`) and quoted values are supported. Classic two-token rules
+  remain fully backward compatible.
+- Quote-aware lexer for rule lines.
 - Per-request HTTP header cache for efficient named-header matching.
+- `guard.max_arg_length` (default 65536 = 64 KiB) — hard cap on the string
+  used for regex matching and logging. Prevents memory/CPU amplification
+  and one-request disk-fill from huge arguments.
+- CLI context in log lines: when running under the `cli` or `phpdbg` SAPI,
+  every entry is annotated with `[cli:user=…,script=…,parent=…]`.
+- WeCom notifier source labelling (`src: …`) with configurable
+  `NOTIFIER_SOURCE_LABEL` and automatic fallback (hostname → FQDN →
+  HTTP_HOST → REMOTE_ADDR).
+- Packaging: example `logrotate.conf` and default `whitelist.conf`.
 - Load-time validation: unknown field names are a parse error.
-- Tests covering the new field-matching behaviour
-  (`tests/test_guard_list_fields.php`).
+- Tests covering field-matching behaviour.
 
 ### Changed
 
 - Default value of `guard.empty_rules_action` is now `block` (fail-closed).
-  Previous default was `allow`.
-- Request ID generation now prefers `/dev/urandom` (with fallback).
+- Request ID generation prefers `/dev/urandom`.
 
 ### Security
 
-- Field conditions allow finer-grained rules (e.g. block `exec` only from
-  upload directories, or whitelist based on a specific header) without
-  weakening the overall model. `block_all` via directory policies remains
-  the recommended bypass-resistant approach.
+- Field conditions enable finer-grained rules (e.g. block `exec` only from
+  upload directories) without weakening the model. `block_all` via directory
+  policies remains the only bypass-resistant mode.
+- `max_arg_length` closes a log-flood / DoS vector from multi-megabyte
+  arguments.
 
 ## [0.0.1-alpha] - 2026-12-25
 

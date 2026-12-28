@@ -29,7 +29,7 @@
 #include <fnmatch.h>
 #include <sys/random.h>
 
-#define GUARD_VERSION "0.0.1-alpha"
+#define GUARD_VERSION "0.0.2-alpha"
 
 #define GUARD_MODE_NONE          0   /* extension effectively disabled */
 #define GUARD_MODE_DISABLED      GUARD_MODE_NONE
