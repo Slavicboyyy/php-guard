@@ -47,8 +47,9 @@
 #define GUARD_PHP_MM        GUARD_STR(PHP_MAJOR_VERSION) "." GUARD_STR(PHP_MINOR_VERSION)
 
 #define GUARD_DEFAULT_RULES_FILE "/etc/php-guard/" GUARD_PHP_MM "/rules.conf"
+#define GUARD_DEFAULT_EXCEPTION_FILE "/etc/php-guard/" GUARD_PHP_MM "/whitelist.conf"
 #define GUARD_DEFAULT_POLICY_DIR "/etc/php-guard/" GUARD_PHP_MM "/policy.d"
-#define GUARD_DEFAULT_LOG_FILE   "/var/log/php-" GUARD_PHP_MM "-guard.log"
+#define GUARD_DEFAULT_LOG_FILE   "/var/log/php" GUARD_PHP_MM "-guard.log"
 
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
@@ -193,7 +194,7 @@ PHP_GINIT_FUNCTION(guard)
     guard_globals->rules_file     = GUARD_DEFAULT_RULES_FILE;
     guard_globals->empty_rules_action = GUARD_EMPTY_RULES_BLOCK;
     guard_globals->policy_dir     = GUARD_DEFAULT_POLICY_DIR;
-    guard_globals->whitelist_file = "";
+    guard_globals->whitelist_file = GUARD_DEFAULT_EXCEPTION_FILE;
     guard_globals->mode           = GUARD_MODE_LOG;
     guard_globals->backtrace      = 0;
     guard_globals->policy_owner   = "root";
@@ -231,7 +232,7 @@ PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("guard.policy_group", "root",
                       PHP_INI_SYSTEM, OnUpdateString,
                       policy_group, zend_guard_globals, guard_globals)
-    STD_PHP_INI_ENTRY("guard.whitelist_file", "",
+    STD_PHP_INI_ENTRY("guard.whitelist_file", GUARD_DEFAULT_EXCEPTION_FILE,
                       PHP_INI_SYSTEM, OnUpdateString,
                       whitelist_file, zend_guard_globals, guard_globals)
     PHP_INI_ENTRY("guard.mode", "log", PHP_INI_SYSTEM, OnUpdateMode)

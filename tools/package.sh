@@ -125,6 +125,7 @@ mkdir -p "$PKG_DIR/DEBIAN"
 cp "${BUILD_DIR}/modules/${EXT_NAME}.so" "$PKG_DIR/usr/lib/php/${EXT_DIR_NAME}/${EXT_NAME}.so"
 cp packaging/guard.ini "$PKG_DIR/etc/php/${PHP_VER}/mods-available/${EXT_NAME}.ini"
 cp packaging/rules.conf "$PKG_DIR/etc/php-guard/${PHP_VER}/rules.conf"
+cp packaging/whitelist.conf "$PKG_DIR/etc/php-guard/${PHP_VER}/whitelist.conf"
 
 awk -v php_ver="$PHP_VER" -v deb_version="$DEB_VERSION" -v arch="$ARCH" '{
   gsub(/@PHP_VER@/, php_ver)
