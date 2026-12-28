@@ -184,11 +184,8 @@ static guard_rule *whitelist       = NULL;
 static int            whitelist_count = 0;
 static int            whitelist_cap   = 0;
 
-/* Load-time flags: which context fields the loaded rules/whitelist
- * actually need.  Conditions with match_all=1 never force extraction. */
-#include <stdatomic.h>
-static atomic_int atomic_store_explicit(&guard_need_headers, 0, memory_order_relaxed);   /* any header / user_agent condition */
-static atomic_int atomic_store_explicit(&guard_need_bt_file, 0, memory_order_relaxed);   /* any backtrace_file condition      */
+static atomic_int guard_need_headers = 0;
+static atomic_int guard_need_bt_file = 0;
 
 #define GUARD_MAX_RULE_TOKENS 32
 
