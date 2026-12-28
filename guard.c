@@ -1741,6 +1741,17 @@ static void guard_load_file(const char *path,
     fclose(fp);
 }
 
+/* Free rule_indices payloads stored in by_func_hash.
+ * Called by zend_hash_destroy via the dtor registered at init. */
+static void guard_rule_indices_dtor(zval *el)
+{
+    rule_indices *ri = Z_PTR_P(el);
+    if (ri) {
+        free(ri->indices);
+        free(ri);
+    }
+}
+
 static void guard_build_hash(void)
 {
     if (rules_count < GUARD_HASH_THRESHOLD) return;
@@ -1752,13 +1763,6 @@ static void guard_build_hash(void)
         }
     }
 
-    static void guard_rule_indices_dtor(zval *el) {
-        rule_indices *ri = Z_PTR_P(el);
-        if (ri) {
-            free(ri->indices);
-            free(ri);
-        }
-    }
     zend_hash_init(&by_func_hash, rules_count * 2, NULL, guard_rule_indices_dtor, 0);
     for (int i = 0; i < rules_count; i++) {
         const char *fn = rules[i].function_name;
