@@ -225,6 +225,7 @@ ZEND_BEGIN_MODULE_GLOBALS(guard)
     zend_bool    allow_runtime_reload;
     zend_long    max_log_lines_per_request;
     zend_long    max_log_size;
+    zend_long    max_arg_length;
     zend_long    log_lines_this_request;
     zend_bool    log_limit_reached;
     zend_string *request_id;
@@ -257,6 +258,7 @@ PHP_GINIT_FUNCTION(guard)
     guard_globals->allow_runtime_reload = 0;
     guard_globals->max_log_lines_per_request = 1000;
     guard_globals->max_log_size = 104857600;   /* 100 MB */
+    guard_globals->max_arg_length = 65536;     /* 64 KB */
     guard_globals->log_lines_this_request = 0;
     guard_globals->log_limit_reached = 0;
     guard_globals->request_id     = NULL;
@@ -306,6 +308,15 @@ PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("guard.max_log_size", "104857600",
                       PHP_INI_SYSTEM, OnUpdateLong,
                       max_log_size, zend_guard_globals, guard_globals)
+    /* Cap the string that is regex-matched and logged per hooked call.
+     * 0 disables the cap.  Without it a single exec()/eval() call with a
+     * multi-megabyte argument (bounded only by post_max_size / memory_limit)
+     * is captured, escaped and regex-scanned whole, and appended to the
+     * guard log as one huge line: memory/CPU amplification and a one-request
+     * disk-fill vector. */
+    STD_PHP_INI_ENTRY("guard.max_arg_length", "65536",
+                      PHP_INI_SYSTEM, OnUpdateLong,
+                      max_arg_length, zend_guard_globals, guard_globals)
 PHP_INI_END()
 
 static int guard_random_bytes(void *buf, size_t len)
@@ -406,6 +417,49 @@ static zend_string *guard_escape_server_var(const char *key)
         return NULL;
     }
     return guard_escape(ZSTR_VAL(v), ZSTR_LEN(v));
+}
+
+/* returns non-zero when a captured argument string exceeds
+ * guard.max_arg_length. */
+static zend_bool guard_args_oversize(size_t len)
+{
+    zend_long cap = GUARD_G(max_arg_length);
+    return cap > 0 && len > (size_t)cap;
+}
+
+/* bounded copy for argument strings that exceed
+ * guard.max_arg_length.  The copy is capped and ends with an explicit
+ * marker so operators can tell a truncated capture from a complete one.
+ * Returns a malloc'd NUL-terminated string, or NULL when the input is
+ * within the cap or on allocation failure (callers then keep the
+ * original string but still treat the call as oversize — fail closed). */
+static char *guard_cap_args(const char *s, size_t len)
+{
+    zend_long cap = GUARD_G(max_arg_length);
+    static const char marker[] = " ...[guard:TRUNCATED]";
+    size_t keep;
+    char *out;
+
+    if (cap <= 0 || len <= (size_t)cap) {
+        return NULL;
+    }
+
+    keep = (size_t)cap;
+    if (keep > sizeof(marker) - 1) {
+        keep -= sizeof(marker) - 1;
+    } else {
+        keep = 0;
+    }
+
+    out = malloc(keep + sizeof(marker));
+    if (!out) {
+        return NULL;
+    }
+    if (keep) {
+        memcpy(out, s, keep);
+    }
+    memcpy(out + keep, marker, sizeof(marker));   /* includes the NUL */
+    return out;
 }
 
 static zend_long guard_mode_from_string(const char *v)
@@ -1859,11 +1913,34 @@ static int guard_whitelist_allows(const char *func_name, const char *args_str,
     return 0;
 }
 
+/* store a private copy of the matched-rule text.  Previously the
+ * pointer handed to the caller went straight into rules[].pattern, which a
+ * concurrent rule reload (RINIT mtime auto-reload or guard_reload()) frees
+ * in another ZTS thread while the caller is still writing it to the log or
+ * formatting the error message — a use-after-free read.  Ownership: the
+ * caller receives a malloc'd string (possibly "") or NULL on allocation
+ * failure and must free() it; every call site already NULL-checks. */
+static void guard_rule_set(char **slot, const char *s)
+{
+    char *copy;
+
+    if (!slot) {
+        return;
+    }
+    copy = strdup(s ? s : "");
+    if (!copy) {
+        return;                      /* keep the previous value on OOM */
+    }
+    free(*slot);
+    *slot = copy;
+}
+
 static int guard_check_block(const char *func_name, const char *args_str,
-                                const char **matched_rule,
+                                char **matched_rule,
                                 guard_match_ctx *ctx)
 {
-    if (matched_rule) *matched_rule = "";
+    if (matched_rule) *matched_rule = NULL;
+    guard_rule_set(matched_rule, "");
     zend_long mode = GUARD_G(mode);
 
     /* none / disabled — completely skip all checking and logging decisions */
@@ -1875,10 +1952,10 @@ static int guard_check_block(const char *func_name, const char *args_str,
         int wl = guard_whitelist_allows(func_name, args_str, ctx);
         GUARD_UNLOCK();
         if (wl) {
-            if (matched_rule) *matched_rule = "(whitelist)";
+            guard_rule_set(matched_rule, "(whitelist)");
             return 0;
         }
-        if (matched_rule) *matched_rule = "(block_all)";
+        guard_rule_set(matched_rule, "(block_all)");
         return 1;
     }
 
@@ -1887,23 +1964,23 @@ static int guard_check_block(const char *func_name, const char *args_str,
     if (rules_count == 0) {
         switch (GUARD_G(empty_rules_action)) {
             case GUARD_EMPTY_RULES_BLOCK:
-                if (matched_rule) *matched_rule = "(no_rules)";
+                guard_rule_set(matched_rule, "(no_rules)");
                 GUARD_UNLOCK();
                 return 1;
             case GUARD_EMPTY_RULES_LOG:
-                if (matched_rule) *matched_rule = "(no_rules)";
+                guard_rule_set(matched_rule, "(no_rules)");
                 GUARD_UNLOCK();
                 return 0;
             case GUARD_EMPTY_RULES_ALLOW:
             default:
-                if (matched_rule) *matched_rule = "";
+                guard_rule_set(matched_rule, "");
                 GUARD_UNLOCK();
                 return 0;
         }
     }
 
     if (guard_whitelist_allows(func_name, args_str, ctx)) {
-        if (matched_rule) *matched_rule = "(whitelist)";
+        guard_rule_set(matched_rule, "(whitelist)");
         GUARD_UNLOCK();
         return 0;
     }
@@ -1918,7 +1995,7 @@ static int guard_check_block(const char *func_name, const char *args_str,
                 if (idx < 0 || idx >= rules_count) continue;
                 guard_rule *r = &rules[idx];
                 if (guard_rule_matches(r, args_str, ctx)) {
-                    if (matched_rule) *matched_rule = r->pattern;
+                    guard_rule_set(matched_rule, r->pattern);
                     blocked = 1;
                     break;
                 }
@@ -1931,7 +2008,7 @@ static int guard_check_block(const char *func_name, const char *args_str,
                  continue;
              }
             if (guard_rule_matches(&rules[i], args_str, ctx)) {
-                if (matched_rule) *matched_rule = rules[i].pattern;
+                guard_rule_set(matched_rule, rules[i].pattern);
                 blocked = 1;
                 break;
             }
@@ -1988,6 +2065,19 @@ static FILE *guard_open_log(const char *path)
 
     int fd = open(path, flags, 0640);
     if (fd < 0) {
+        /* one-shot warning.  A permission problem (e.g. a
+         * logrotate "create" line with the wrong owner) must not silently
+         * disable guard logging for the lifetime of the process — the
+         * operator has to see it somewhere, and the PHP error log is the
+         * only channel left when the guard log itself is unwritable. */
+        static zend_bool open_warned = 0;
+        if (!open_warned) {
+            open_warned = 1;
+            php_error_docref(NULL, E_WARNING,
+                "guard: cannot open log file '%s': %s; guard logging is "
+                "disabled until the file can be opened",
+                path, strerror(errno));
+        }
         return NULL;
     }
 
@@ -2187,9 +2277,65 @@ static void guard_append_shell_normalized(smart_str *out,
                                           const char *s, size_t len)
 {
     int sq = 0, dq = 0;
+    int ansi = 0;   /* inside $'...' ANSI-C quoting */
 
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
+
+        /* decode ANSI-C quoting ($'...') the way bash/ksh do
+         * before the command is actually executed.  Previously the token
+         * was left verbatim, so $'c\x61t' never matched a block rule on
+         * "cat" while the shell still ran cat.  dash (no ANSI-C support)
+         * would have executed the literal text, so decoding it here is
+         * over-normalization for dash and therefore fail-safe. */
+        if (ansi) {
+            if (c == '\'') {
+                ansi = 0;
+                continue;
+            }
+            if (c == '\\' && i + 1 < len) {
+                unsigned char n = (unsigned char)s[++i];
+                if (n == 'x' && i + 2 < len &&
+                    isxdigit((unsigned char)s[i + 1]) &&
+                    isxdigit((unsigned char)s[i + 2])) {
+                    char h[3] = { s[i + 1], s[i + 2], 0 };
+                    smart_str_appendc(out, (char)strtoul(h, NULL, 16));
+                    i += 2;
+                } else if (n >= '0' && n <= '7') {
+                    unsigned int v = n - '0';
+                    int digits = 1;
+                    while (digits < 3 && i + 1 < len &&
+                           s[i + 1] >= '0' && s[i + 1] <= '7') {
+                        v = v * 8 + (unsigned)(s[++i] - '0');
+                        digits++;
+                    }
+                    smart_str_appendc(out, (char)v);
+                } else if (n == 'n' || n == 'r' || n == 't') {
+                    smart_str_appendc(out, ' ');   /* shell whitespace */
+                } else if (n == '\\' || n == '\'' || n == '"') {
+                    smart_str_appendc(out, (char)n);
+                } else if (n == 'a' || n == 'b' || n == 'e' || n == 'E' ||
+                           n == 'f' || n == 'v') {
+                    /* control chars: match POSIX [[:cntrl:]] rules */
+                    static const unsigned char ctl[] = {
+                        ['a'] = 0x07, ['b'] = 0x08, ['e'] = 0x1b,
+                        ['E'] = 0x1b, ['f'] = 0x0c, ['v'] = 0x0b
+                    };
+                    smart_str_appendc(out, (char)ctl[n]);
+                } else {
+                    /* unknown escape: bash keeps backslash and char */
+                    smart_str_appendc(out, '\\');
+                    smart_str_appendc(out, (char)n);
+                }
+                continue;
+            }
+            if (c == '\n' || c == '\r' || c == '\t') {
+                smart_str_appendc(out, ' ');
+                continue;
+            }
+            smart_str_appendc(out, (char)c);
+            continue;
+        }
 
         if (c == '\\' && !sq && i + 1 < len) {
             unsigned char n = (unsigned char)s[++i];
@@ -2218,6 +2364,15 @@ static void guard_append_shell_normalized(smart_str *out,
 
         if (c == '\'' && !dq) { sq = !sq; continue; }
         if (c == '"'  && !sq) { dq = !dq; continue; }
+
+        /* $' opens ANSI-C quoting outside any other quotes.
+         * Inside double or single quotes bash keeps $'...' literal, so
+         * leave it untouched there. */
+        if (!sq && !dq && c == '$' && i + 1 < len && s[i + 1] == '\'') {
+            ansi = 1;
+            i++;
+            continue;
+        }
 
         if (!sq && c == '$') {
             if (i + 6 <= len && memcmp(s + i, "${IFS}", 6) == 0) {
@@ -2343,12 +2498,25 @@ static void guard_hook_generic(
     smart_str_0(&args);
     const char *args_str = args.s ? ZSTR_VAL(args.s) : "";
 
+    /* bound the string that is regex-matched, shell-normalized
+     * and logged.  In blocking modes an oversize capture fails closed. */
+    int oversized = 0;
+    char *capped = NULL;
+    if (args.s && guard_args_oversize(ZSTR_LEN(args.s))) {
+        oversized = 1;
+        capped = guard_cap_args(ZSTR_VAL(args.s), ZSTR_LEN(args.s));
+        if (capped) {
+            args_str = capped;
+        }
+    }
+
     /* One call context per hook invocation: shared by the raw-args and
      * shell-normalized checks so headers/backtrace are built once. */
     guard_match_ctx ctx;
     guard_ctx_init(&ctx, execute_data, NULL);
 
-    const char *rule = "";
+    /* rule text is a malloc'd copy owned by this caller. */
+    char *rule = NULL;
     int block = guard_check_block(func_name, args_str, &rule, &ctx);
 
     if (!block && args.s && guard_is_shell_func(func_name)) {
@@ -2357,10 +2525,15 @@ static void guard_hook_generic(
         smart_str_0(&norm);
 
         if (norm.s && ZSTR_LEN(norm.s) > 0) {
-            const char *rule2 = "";
+            char *rule2 = NULL;
             block = guard_check_block(func_name, ZSTR_VAL(norm.s), &rule2, &ctx);
             if (block) {
-                rule = rule2;
+                if (rule) {
+                    free(rule);
+                }
+                rule = rule2;            /* take ownership */
+            } else if (rule2) {
+                free(rule2);
             }
         }
         if (norm.s) {
@@ -2370,6 +2543,17 @@ static void guard_hook_generic(
 
     if (GUARD_G(mode) == GUARD_MODE_LOG) {
         block = 0;
+    }
+
+    /* fail closed on oversize captures in blocking modes.  A
+     * rule cannot be evaluated reliably against input beyond the cap, so
+     * the call is blocked instead of being allowed unanalyzed. */
+    if (!block && oversized &&
+        GUARD_G(mode) != GUARD_MODE_LOG &&
+        GUARD_G(mode) != GUARD_MODE_NONE) {
+        block = 1;
+        free(rule);
+        rule = strdup("(oversize_args)");
     }
 
     const char *action = block ? "BLOCK" : "LOG";
@@ -2387,12 +2571,22 @@ static void guard_hook_generic(
     if (args.s) {
         zend_string_release(args.s);
     }
+    if (capped) {
+        free(capped);
+    }
 
     if (block) {
         zend_throw_error(NULL,
             "guard: %s() blocked by rule '%s'",
             func_name, (rule && *rule) ? rule : "(block)");
+        if (rule) {
+            free(rule);
+        }
         RETURN_THROWS();
+    }
+
+    if (rule) {
+        free(rule);
     }
 
     orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
@@ -2426,11 +2620,29 @@ static zend_op_array *guard_compile_string(zval *source_string, char *filename)
     const char  *src = str ? ZSTR_VAL(str) : "";
     const char  *fname = filename ? filename : "(eval)";
 
+    /* bound the eval source that is regex-matched and logged;
+     * fail closed on oversize input in blocking modes. */
+    int oversized = 0;
+    char *capped = NULL;
+    if (str && guard_args_oversize(ZSTR_LEN(str))) {
+        oversized = 1;
+        capped = guard_cap_args(src, ZSTR_LEN(str));
+        if (capped) {
+            src = capped;
+        }
+    }
+
     guard_match_ctx ctx;
     guard_ctx_init(&ctx, NULL, fname);
 
-    const char *rule = "";
+    /* rule text is a malloc'd copy owned by this caller. */
+    char *rule = NULL;
     int block = guard_check_block("eval", src, &rule, &ctx);
+    if (!block && oversized && GUARD_G(mode) != GUARD_MODE_LOG) {
+        block = 1;
+        free(rule);
+        rule = strdup("(oversize_args)");
+    }
     const char *action = guard_action_for(block);
 
     guard_write_log(GUARD_G(log_file), action, rule,
@@ -2442,12 +2654,15 @@ static zend_op_array *guard_compile_string(zval *source_string, char *filename)
                            "eval", src, NULL, fname, 0);
     }
     if (str) zend_string_release(str);
+    if (capped) free(capped);
 
     if (block) {
         zend_throw_error(NULL,
             "Security policy: eval() is blocked by guard");
+        if (rule) free(rule);
         return NULL;
     }
+    if (rule) free(rule);
     return orig_compile_string(source_string, filename);
 }
 #elif PHP_VERSION_ID < 80200
@@ -2461,11 +2676,29 @@ static zend_op_array *guard_compile_string(zend_string *source_string,
     const char *src   = ZSTR_VAL(source_string);
     const char *fname = filename ? filename : "(eval)";
 
+    /* bound the eval source that is regex-matched and logged;
+     * fail closed on oversize input in blocking modes. */
+    int oversized = 0;
+    char *capped = NULL;
+    if (guard_args_oversize(ZSTR_LEN(source_string))) {
+        oversized = 1;
+        capped = guard_cap_args(src, ZSTR_LEN(source_string));
+        if (capped) {
+            src = capped;
+        }
+    }
+
     guard_match_ctx ctx;
     guard_ctx_init(&ctx, NULL, fname);
 
-    const char *rule = "";
+    /* rule text is a malloc'd copy owned by this caller. */
+    char *rule = NULL;
     int block = guard_check_block("eval", src, &rule, &ctx);
+    if (!block && oversized && GUARD_G(mode) != GUARD_MODE_LOG) {
+        block = 1;
+        free(rule);
+        rule = strdup("(oversize_args)");
+    }
     const char *action = guard_action_for(block);
 
     guard_write_log(GUARD_G(log_file), action, rule,
@@ -2477,11 +2710,15 @@ static zend_op_array *guard_compile_string(zend_string *source_string,
                            "eval", src, NULL, fname, 0);
     }
 
+    if (capped) free(capped);
+
     if (block) {
         zend_throw_error(NULL,
             "Security policy: eval() is blocked by guard");
+        if (rule) free(rule);
         return NULL;
     }
+    if (rule) free(rule);
     return orig_compile_string(source_string, filename);
 }
 #else
@@ -2496,11 +2733,29 @@ static zend_op_array *guard_compile_string(zend_string *source_string,
     const char *src   = ZSTR_VAL(source_string);
     const char *fname = filename ? filename : "(eval)";
 
+    /* bound the eval source that is regex-matched and logged;
+     * fail closed on oversize input in blocking modes. */
+    int oversized = 0;
+    char *capped = NULL;
+    if (guard_args_oversize(ZSTR_LEN(source_string))) {
+        oversized = 1;
+        capped = guard_cap_args(src, ZSTR_LEN(source_string));
+        if (capped) {
+            src = capped;
+        }
+    }
+
     guard_match_ctx ctx;
     guard_ctx_init(&ctx, NULL, fname);
 
-    const char *rule = "";
+    /* rule text is a malloc'd copy owned by this caller. */
+    char *rule = NULL;
     int block = guard_check_block("eval", src, &rule, &ctx);
+    if (!block && oversized && GUARD_G(mode) != GUARD_MODE_LOG) {
+        block = 1;
+        free(rule);
+        rule = strdup("(oversize_args)");
+    }
     const char *action = guard_action_for(block);
 
     guard_write_log(GUARD_G(log_file), action, rule,
@@ -2512,11 +2767,15 @@ static zend_op_array *guard_compile_string(zend_string *source_string,
                            "eval", src, NULL, fname, 0);
     }
 
+    if (capped) free(capped);
+
     if (block) {
         zend_throw_error(NULL,
             "Security policy: eval() is blocked by guard");
+        if (rule) free(rule);
         return NULL;
     }
+    if (rule) free(rule);
     return orig_compile_string(source_string, filename, position);
 }
 #endif

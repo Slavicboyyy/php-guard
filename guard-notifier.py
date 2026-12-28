@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""php-guard-wecom-notifier v1.5 — routing + dedup + rate-limit + drop logging."""
+"""php-guard-wecom-notifier — routing + dedup + rate-limit + drop logging."""
 import os, sys, json, time, queue, signal, threading, subprocess
 import urllib.request, urllib.error
 from dataclasses import dataclass
@@ -144,20 +144,25 @@ def format_batch(events):
     lines = [f"**phpguard** — {sum(c for _, c in events)} events"]
     for e, cnt in events:
         icon = {"BLOCK": "🛑", "ALLOW": "✅", "LOG": "📝"}.get(e.action, "•")
-        lines.append(f"\n{icon} **{e.action}** `{e.func}` from `{e.ip}` × {cnt}")
-        lines.append(f"> `{e.method} {md_escape(safe_uri(e.uri))}`")
+        # every field interpolated into the message must be
+        # md_escape()d.  func/ip/method/file/line come from the log and
+        # REMOTE_ADDR/REQUEST_METHOD/headers are client-influenced; a raw
+        # backtick or bracket lets an attacker close the code span and
+        # inject markdown into the admin's WeCom client.
+        lines.append(f"\n{icon} **{e.action}** `{md_escape(e.func)}` from `{md_escape(e.ip)}` × {cnt}")
+        lines.append(f"> `{md_escape(e.method)} {md_escape(safe_uri(e.uri))}`")
 
         if (not EXFIL_GUARD) or INCLUDE_ARGS:
             arg = redact_secrets(e.args) if EXFIL_GUARD else e.args
-            lines.append(f"> args: `{truncate(arg, ARG_MAX)}`")
+            lines.append(f"> args: `{md_escape(truncate(arg, ARG_MAX))}`")
 
         if md_escape(e.rule):
             lines.append(f"> rule: `{md_escape(e.rule)[:140]}`")
 
         if (not EXFIL_GUARD) or INCLUDE_BACKTRACE:
             bt = redact_secrets(e.backtrace) if EXFIL_GUARD else e.backtrace
-            lines.append(f"> bt: `{truncate(bt, BT_MAX)}`")
-        lines.append(f"> @ `{md_escape(e.file)}:{e.line}` | pid={e.pid} rid={e.rid}")
+            lines.append(f"> bt: `{md_escape(truncate(bt, BT_MAX))}`")
+        lines.append(f"> @ `{md_escape(e.file)}:{md_escape(e.line)}` | pid={md_escape(e.pid)} rid={md_escape(e.rid)}")
     return truncate("\n".join(lines), MAX_CONTENT)
 
 def send_wecom(url: str, content: str) -> bool:
