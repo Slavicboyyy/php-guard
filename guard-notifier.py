@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""php-guard-wecom-notifier v1.5 — routing + dedup + rate-limit + drop logging."""
+"""php-guard-wecom-notifier — routing + dedup + rate-limit + drop logging + source label."""
 import os, sys, json, time, queue, signal, threading, subprocess
 import urllib.request, urllib.error
+import socket
 from dataclasses import dataclass
 import re
 from urllib.parse import urlsplit
+
+# Hardcoded origin label ("src: ...") shown in every notice.  When left
+# empty the source is resolved automatically — see resolve_source() below.
+SOURCE_LABEL     = os.environ.get("NOTIFIER_SOURCE_LABEL", "").strip()
 
 WECOM_URL_BLOCK  = os.environ.get("WECOM_URL_BLOCK", "")
 WECOM_URL_ALLOW  = os.environ.get("WECOM_URL_ALLOW", "")
@@ -132,24 +137,89 @@ def truncate(s: str, n: int) -> str:
         return s
     return s.encode("utf-8")[:n].decode("utf-8", errors="ignore") + "\n…(truncated)"
 
+_MD_SPECIALS = str.maketrans({
+    "`": "'", "*": "\\*", "_": "\\_", "[": "\\[",
+    "]": "\\]", "(": "\\(", ")": "\\)",
+})
+
+def md_escape(s: str) -> str:
+    return s.translate(_MD_SPECIALS) if s else ""
+
+# ---------------------------------------------------------------------------
+# Source identification — where did the events in this notice come from?
+#
+# guard.c logs REMOTE_ADDR / HTTP_HOST from $_SERVER; when PHP runs from the
+# command line both are absent and the log line carries "-", so a
+# CLI-originated event used to carry no origin information at all.  The
+# source label is resolved by checking candidates in this order (first
+# non-empty wins):
+#
+#   1. NOTIFIER_SOURCE_LABEL  hardcoded override in the notifier config;
+#                             when defined it wins over every probe below
+#   2. source server name     socket.gethostname() of the machine running
+#                             the notifier (the log tailer runs on the
+#                             source server, so this names the origin box)
+#   3. main server DNS        socket.getfqdn() when the machine has a FQDN
+#   4. server defined host    HTTP_HOST as logged for the event
+#   5. server defined ip      REMOTE_ADDR as logged for the event
+#   6. literal "unknown"      never expected; keeps messages well-formed
+#
+# Whatever reaches the markdown message is md_escape()d by the caller:
+# HTTP_HOST is client-controlled, and the label itself may contain
+# markdown metacharacters.
+# ---------------------------------------------------------------------------
+def _machine_names():
+    name = fqdn = ""
+    try:
+        name = (socket.gethostname() or "").strip()
+    except Exception:
+        pass
+    try:
+        fqdn = (socket.getfqdn() or "").strip()
+    except Exception:
+        pass
+    return name, fqdn
+
+_HOSTNAME, _FQDN = _machine_names()
+
+def resolve_source(e=None) -> str:
+    if SOURCE_LABEL:
+        return SOURCE_LABEL
+    if _HOSTNAME:
+        return _HOSTNAME
+    if _FQDN:
+        return _FQDN
+    if e is not None:
+        if e.host and e.host != "-":
+            return e.host
+        if e.ip and e.ip != "-":
+            return e.ip
+    return "unknown"
+
 def format_batch(events):
-    lines = [f"**phpguard** — {sum(c for _, c in events)} events"]
+    src = md_escape(resolve_source(events[0][0] if events else None)) or "unknown"
+    lines = [f"**phpguard** — {sum(c for _, c in events)} events — src: {src}"]
     for e, cnt in events:
         icon = {"BLOCK": "🛑", "ALLOW": "✅", "LOG": "📝"}.get(e.action, "•")
-        lines.append(f"\n{icon} **{e.action}** `{e.func}` from `{e.ip}` × {cnt}")
-        lines.append(f"> `{e.method} {safe_uri(e.uri)}`")
+        # every field interpolated into the message must be
+        # md_escape()d.  func/ip/method/file/line come from the log and
+        # REMOTE_ADDR/REQUEST_METHOD/headers are client-influenced; a raw
+        # backtick or bracket lets an attacker close the code span and
+        # inject markdown into the admin's WeCom client.
+        lines.append(f"\n{icon} **{e.action}** `{md_escape(e.func)}` from `{md_escape(e.ip)}` × {cnt}")
+        lines.append(f"> `{md_escape(e.method)} {md_escape(safe_uri(e.uri))}`")
 
         if (not EXFIL_GUARD) or INCLUDE_ARGS:
             arg = redact_secrets(e.args) if EXFIL_GUARD else e.args
-            lines.append(f"> args: `{truncate(arg, ARG_MAX)}`")
+            lines.append(f"> args: `{md_escape(truncate(arg, ARG_MAX))}`")
 
-        if e.rule:
-            lines.append(f"> rule: `{e.rule[:140]}`")
+        if md_escape(e.rule):
+            lines.append(f"> rule: `{md_escape(e.rule)[:140]}`")
 
         if (not EXFIL_GUARD) or INCLUDE_BACKTRACE:
             bt = redact_secrets(e.backtrace) if EXFIL_GUARD else e.backtrace
-            lines.append(f"> bt: `{truncate(bt, BT_MAX)}`")
-        lines.append(f"> @ `{e.file}:{e.line}` | pid={e.pid} rid={e.rid}")
+            lines.append(f"> bt: `{md_escape(truncate(bt, BT_MAX))}`")
+        lines.append(f"> @ `{md_escape(e.file)}:{md_escape(e.line)}` | pid={md_escape(e.pid)} rid={md_escape(e.rid)}")
     return truncate("\n".join(lines), MAX_CONTENT)
 
 def send_wecom(url: str, content: str) -> bool:
@@ -206,7 +276,7 @@ def reader(q: queue.Queue, stop: threading.Event):
         if not stop.is_set(): time.sleep(1)
 
 def dedup_key(e: Event):
-    return (e.func, e.ip, e.rule, e.action)
+    return (e.func, e.ip, md_escape(e.rule), e.action)
 
 def main():
     stop = threading.Event()
@@ -232,6 +302,11 @@ def main():
                 url = route(e)
                 if url:
                     by_url.setdefault(url, []).append((e, cnt))
+            # Prune stale dedup entries so the map cannot grow without bound.
+            now = time.time()
+            stale = [k for k, ts in last_sent.items() if now - ts >= DEDUP_WINDOW]
+            for k in stale:
+                del last_sent[k]
             for url, group in by_url.items():
                 if send_wecom(url, format_batch(group)):
                     for e, _ in group:

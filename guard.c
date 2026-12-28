@@ -26,6 +26,7 @@
 #include <pwd.h>
 #include <grp.h>
 #include <ctype.h>
+#include <fnmatch.h>
 #include <sys/random.h>
 
 #define GUARD_VERSION "0.0.1-alpha"
@@ -127,12 +128,53 @@ static guard_compile_string_t orig_compile_string = NULL;
 /* Per-process request counter for unique request_id (safe under ZTS via atomic) */
 static atomic_ullong guard_request_counter = 0;
 
+/* Extra matchable fields for guard_list rules / whitelist entries.
+ *
+ * Rule grammar (both rules.conf and the whitelist file):
+ *
+ *     <function> <args_pattern> [field=pattern ...]
+ *
+ * The first two tokens keep their historic meaning (function name and
+ * POSIX ERE against the stringified arguments).  Every further token is
+ * an optional key=value condition; all conditions are ANDed.  Supported
+ * fields map onto the fields already present in the log format:
+ *
+ *     header=<glob>            whole serialized HTTP header blob
+ *     header.<Name>=<glob>     one specific header (name case-insensitive)
+ *     user_agent=<glob>        raw User-Agent
+ *     file=<glob>              file the call was made from (nearest user frame)
+ *     backtrace_file=<glob>    file from the nearest backtrace frame
+ *
+ * A value of exactly "*" is a no-op ("match anything / ignore this
+ * condition").  Inside a value "*" is a glob wildcard via fnmatch()
+ * WITHOUT FNM_PATHNAME, so it also matches '/' in paths.  Header names
+ * are normalised to lowercase at parse time (RFC 9110 case-insensitivity)
+ * and looked up in a lowercase-keyed map built once per request.
+ */
+typedef enum {
+    GUARD_FIELD_HEADER_ANY,      /* header=...          -> whole blob     */
+    GUARD_FIELD_HEADER_NAMED,    /* header.<Name>=...                     */
+    GUARD_FIELD_USER_AGENT,      /* user_agent=...                        */
+    GUARD_FIELD_FILE,            /* file=...                              */
+    GUARD_FIELD_BT_FILE          /* backtrace_file=...                    */
+} guard_field_kind;
+
+typedef struct {
+    guard_field_kind kind;
+    char *header_name_lc;   /* lowercase, only for GUARD_FIELD_HEADER_NAMED */
+    char *pattern;          /* fnmatch() glob pattern */
+    int    match_all;       /* pattern was exactly "*" -> no-op */
+} guard_condition;
+
 typedef struct {
     char *function_name;
     char *pattern;
     regex_t regex;
     int    regex_ok;
     int    is_wildcard;
+    guard_condition *conditions;
+    int    condition_count;
+    int    condition_cap;
 } guard_rule;
 
 static guard_rule *rules       = NULL;
@@ -142,6 +184,11 @@ static int            rules_cap   = 0;
 static guard_rule *whitelist       = NULL;
 static int            whitelist_count = 0;
 static int            whitelist_cap   = 0;
+
+static atomic_int guard_need_headers = 0;
+static atomic_int guard_need_bt_file = 0;
+
+#define GUARD_MAX_RULE_TOKENS 32
 
 typedef struct {
     int *indices;
@@ -179,9 +226,19 @@ ZEND_BEGIN_MODULE_GLOBALS(guard)
     zend_bool    allow_runtime_reload;
     zend_long    max_log_lines_per_request;
     zend_long    max_log_size;
+    zend_long    max_arg_length;
     zend_long    log_lines_this_request;
     zend_bool    log_limit_reached;
     zend_string *request_id;
+
+    /* Per-request HTTP header cache for field conditions (built lazily
+     * on the first header/user_agent condition evaluation, freed in
+     * RSHUTDOWN).  hdr_blob is the serialized "Name: value\n" blob used
+     * by bare header=... conditions; hdr_map maps lowercase header names
+     * to their values for header.<Name>=... lookups. */
+    zend_bool    hdr_built;
+    zend_string *hdr_blob;
+    HashTable   *hdr_map;
 ZEND_END_MODULE_GLOBALS(guard)
 
 ZEND_DECLARE_MODULE_GLOBALS(guard)
@@ -202,9 +259,13 @@ PHP_GINIT_FUNCTION(guard)
     guard_globals->allow_runtime_reload = 0;
     guard_globals->max_log_lines_per_request = 1000;
     guard_globals->max_log_size = 104857600;   /* 100 MB */
+    guard_globals->max_arg_length = 65536;     /* 64 KB */
     guard_globals->log_lines_this_request = 0;
     guard_globals->log_limit_reached = 0;
     guard_globals->request_id     = NULL;
+    guard_globals->hdr_built      = 0;
+    guard_globals->hdr_blob       = NULL;
+    guard_globals->hdr_map        = NULL;
 }
 
 /* Forward declaration required because the function is used in PHP_INI_BEGIN below */
@@ -248,6 +309,15 @@ PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("guard.max_log_size", "104857600",
                       PHP_INI_SYSTEM, OnUpdateLong,
                       max_log_size, zend_guard_globals, guard_globals)
+    /* Cap the string that is regex-matched and logged per hooked call.
+     * 0 disables the cap.  Without it a single exec()/eval() call with a
+     * multi-megabyte argument (bounded only by post_max_size / memory_limit)
+     * is captured, escaped and regex-scanned whole, and appended to the
+     * guard log as one huge line: memory/CPU amplification and a one-request
+     * disk-fill vector. */
+    STD_PHP_INI_ENTRY("guard.max_arg_length", "65536",
+                      PHP_INI_SYSTEM, OnUpdateLong,
+                      max_arg_length, zend_guard_globals, guard_globals)
 PHP_INI_END()
 
 static int guard_random_bytes(void *buf, size_t len)
@@ -350,6 +420,49 @@ static zend_string *guard_escape_server_var(const char *key)
     return guard_escape(ZSTR_VAL(v), ZSTR_LEN(v));
 }
 
+/* returns non-zero when a captured argument string exceeds
+ * guard.max_arg_length. */
+static zend_bool guard_args_oversize(size_t len)
+{
+    zend_long cap = GUARD_G(max_arg_length);
+    return cap > 0 && len > (size_t)cap;
+}
+
+/* bounded copy for argument strings that exceed
+ * guard.max_arg_length.  The copy is capped and ends with an explicit
+ * marker so operators can tell a truncated capture from a complete one.
+ * Returns a malloc'd NUL-terminated string, or NULL when the input is
+ * within the cap or on allocation failure (callers then keep the
+ * original string but still treat the call as oversize — fail closed). */
+static char *guard_cap_args(const char *s, size_t len)
+{
+    zend_long cap = GUARD_G(max_arg_length);
+    static const char marker[] = " ...[guard:TRUNCATED]";
+    size_t keep;
+    char *out;
+
+    if (cap <= 0 || len <= (size_t)cap) {
+        return NULL;
+    }
+
+    keep = (size_t)cap;
+    if (keep > sizeof(marker) - 1) {
+        keep -= sizeof(marker) - 1;
+    } else {
+        keep = 0;
+    }
+
+    out = malloc(keep + sizeof(marker));
+    if (!out) {
+        return NULL;
+    }
+    if (keep) {
+        memcpy(out, s, keep);
+    }
+    memcpy(out + keep, marker, sizeof(marker));   /* includes the NUL */
+    return out;
+}
+
 static zend_long guard_mode_from_string(const char *v)
 {
     if (!v) {
@@ -361,22 +474,19 @@ static zend_long guard_mode_from_string(const char *v)
     return -1;
 }
 
+/* Defined below with the field-condition machinery. */
+static void guard_rule_clear(guard_rule *r);
+
 static void guard_free_rules(void)
 {
     for (int i = 0; i < rules_count; i++) {
-        if (rules[i].regex_ok && !rules[i].is_wildcard)
-            regfree(&rules[i].regex);
-        free(rules[i].function_name);
-        free(rules[i].pattern);
+        guard_rule_clear(&rules[i]);
     }
     free(rules);
     rules = NULL; rules_count = 0; rules_cap = 0;
 
     for (int i = 0; i < whitelist_count; i++) {
-        if (whitelist[i].regex_ok && !whitelist[i].is_wildcard)
-            regfree(&whitelist[i].regex);
-        free(whitelist[i].function_name);
-        free(whitelist[i].pattern);
+        guard_rule_clear(&whitelist[i]);
     }
     free(whitelist);
     whitelist = NULL; whitelist_count = 0; whitelist_cap = 0;
@@ -910,6 +1020,567 @@ static void guard_load_dir_policies(const char *dir)
           sizeof(*guard_dir_policies), guard_cmp_policy);
 }
 
+/* --------------------------------------------------------------------- */
+/* Field conditions: tokenizer, parsing, per-request context and matching */
+/* --------------------------------------------------------------------- */
+
+static void ensure_server_loaded(void);   /* defined below, near the logger */
+
+static void guard_free_tokens(char **tokens, int count)
+{
+    int i;
+    for (i = 0; i < count; i++) {
+        free(tokens[i]);
+    }
+}
+
+/* Release every heap pointer owned by a rule (used both when a rule line
+ * is rejected at load time and by guard_free_rules()). */
+static void guard_rule_clear(guard_rule *r)
+{
+    int i;
+    if (r->regex_ok && !r->is_wildcard) {
+        regfree(&r->regex);
+    }
+    free(r->function_name);
+    free(r->pattern);
+    for (i = 0; i < r->condition_count; i++) {
+        free(r->conditions[i].header_name_lc);
+        free(r->conditions[i].pattern);
+    }
+    free(r->conditions);
+    memset(r, 0, sizeof(*r));
+}
+
+typedef enum {
+    GUARD_TOK_NORMAL,
+    GUARD_TOK_DQUOTE,
+    GUARD_TOK_SQUOTE,
+    GUARD_TOK_ESCAPE
+} guard_tok_state;
+
+/* Whitespace-separated tokens for rule lines.
+ *
+ *  - "..." and '...' keep spaces literal; a quote may start mid-token so
+ *    file="/var/www/my dir/*" works.
+ *  - Inside double quotes: \" -> ", \\ -> \, \n -> newline, \t -> tab;
+ *    any other escape keeps the backslash literally (regexes rely on
+ *    \d, \(, ...).
+ *  - Inside single quotes there are no escapes; only ' ends the token.
+ *  - Outside quotes a backslash escapes whitespace (\<space> becomes a
+ *    literal space); any other backslash sequence is kept verbatim so
+ *    legacy unquoted regex patterns survive unchanged.
+ *  - A '#' that starts a token (start of line or after whitespace,
+ *    outside quotes) begins a comment running to end of line; '#' inside
+ *    a token or inside quotes is preserved.
+ *
+ * Returns the number of tokens (up to max_tokens), -1 on out-of-memory
+ * or a too-long token, -2 on an unterminated quote.  Tokens are malloc'd
+ * copies; the caller frees them with guard_free_tokens(). */
+static int guard_tokenize_rule(const char *line, char **tokens, int max_tokens)
+{
+    guard_tok_state st = GUARD_TOK_NORMAL;
+    char   *buf;
+    size_t  blen = 0, bcap = 256;
+    int     tcount = 0;
+    int     rc = -1;
+    const char *p = line;
+
+    buf = malloc(bcap);
+    if (!buf) {
+        return -1;
+    }
+
+#define GUARD_TOK_APPEND(ch)                                            \
+    do {                                                                \
+        if (blen + 1 >= bcap) {                                         \
+            size_t ncap = bcap * 2;                                     \
+            char *nb = realloc(buf, ncap);                              \
+            if (!nb) { goto out; }                                      \
+            buf = nb;                                                   \
+            bcap = ncap;                                                \
+        }                                                               \
+        buf[blen++] = (char)(ch);                                       \
+    } while (0)
+
+    while (*p) {
+        char c = *p++;
+
+        if (st == GUARD_TOK_ESCAPE) {
+            /* Outside quotes a backslash escapes whitespace only; any
+             * other sequence keeps the backslash verbatim so legacy
+             * unquoted regex patterns (\|, \$, \(, \d ...) survive. */
+            if (c == ' ' || c == '\t') {
+                GUARD_TOK_APPEND(' ');
+            } else {
+                GUARD_TOK_APPEND('\\');
+                GUARD_TOK_APPEND(c);
+            }
+            st = GUARD_TOK_NORMAL;
+            continue;
+        }
+        if (st == GUARD_TOK_DQUOTE) {
+            if (c == '\\' && *p) {
+                if (*p == '"' || *p == '\\') { GUARD_TOK_APPEND(*p); p++; }
+                else if (*p == 'n')          { GUARD_TOK_APPEND('\n'); p++; }
+                else if (*p == 't')          { GUARD_TOK_APPEND('\t'); p++; }
+                else GUARD_TOK_APPEND('\\');   /* keep backslash literally */
+                continue;
+            }
+            if (c == '"') { st = GUARD_TOK_NORMAL; continue; }
+            GUARD_TOK_APPEND(c);
+            continue;
+        }
+        if (st == GUARD_TOK_SQUOTE) {
+            if (c == '\'') { st = GUARD_TOK_NORMAL; continue; }
+            GUARD_TOK_APPEND(c);
+            continue;
+        }
+
+        /* GUARD_TOK_NORMAL */
+        if (c == '"')  { st = GUARD_TOK_DQUOTE; continue; }
+        if (c == '\'') { st = GUARD_TOK_SQUOTE; continue; }
+        if (c == '\\') { st = GUARD_TOK_ESCAPE; continue; }
+        if (c == '#' && blen == 0) {
+            break;                       /* comment to end of line */
+        }
+        if (isspace((unsigned char)c)) {
+            if (blen) {
+                buf[blen] = '\0';
+                if (tcount >= max_tokens) { goto out; }
+                tokens[tcount] = strdup(buf);
+                if (!tokens[tcount]) { goto out; }
+                tcount++;
+                blen = 0;
+            }
+            continue;
+        }
+        GUARD_TOK_APPEND(c);
+    }
+
+    if (st == GUARD_TOK_DQUOTE || st == GUARD_TOK_SQUOTE) {
+        rc = -2;                         /* unterminated quote */
+        goto out;
+    }
+    if (blen) {
+        buf[blen] = '\0';
+        if (tcount >= max_tokens) { goto out; }
+        tokens[tcount] = strdup(buf);
+        if (!tokens[tcount]) { goto out; }
+        tcount++;
+    }
+
+    rc = tcount;
+out:
+    if (rc < 0) {
+        guard_free_tokens(tokens, tcount);
+        tcount = 0;
+    }
+    free(buf);
+#undef GUARD_TOK_APPEND
+    return rc;
+}
+
+/* Parse one key=value condition token into a rule.  Returns 0 on
+ * success, -1 on a malformed or unknown condition (the whole line is
+ * then rejected at load time — a typo must never silently widen or drop
+ * a constraint). */
+static int guard_parse_condition(const char *tok, guard_rule *r,
+                                 int lineno, const char *path)
+{
+    const char *eq = strchr(tok, '=');
+    const char *val;
+    size_t klen;
+    guard_field_kind kind;
+    char *name_lc = NULL;
+    guard_condition *c;
+    guard_condition *nc;
+    int ncap;
+
+    if (!eq || eq == tok) {
+        php_error_docref(NULL, E_WARNING,
+            "guard: malformed condition '%s' on line %d of %s "
+            "(expected field=pattern)", tok, lineno, path);
+        return -1;
+    }
+    klen = (size_t)(eq - tok);
+    val  = eq + 1;
+    if (*val == '\0') {
+        php_error_docref(NULL, E_WARNING,
+            "guard: empty pattern for field '%.*s' on line %d of %s",
+            (int)klen, tok, lineno, path);
+        return -1;
+    }
+
+    if (klen == 6 && memcmp(tok, "header", 6) == 0) {
+        kind = GUARD_FIELD_HEADER_ANY;
+    } else if (klen > 7 && memcmp(tok, "header.", 7) == 0) {
+        size_t i;
+        kind = GUARD_FIELD_HEADER_NAMED;
+        name_lc = malloc(klen - 7 + 1);
+        if (!name_lc) {
+            return -1;
+        }
+        for (i = 7; i < klen; i++) {
+            char ch = tok[i];
+            name_lc[i - 7] =
+                (ch == '_') ? '-' : (char)tolower((unsigned char)ch);
+        }
+        name_lc[klen - 7] = '\0';
+        /* Real $_SERVER keys never contain glob metacharacters. */
+        if (strpbrk(name_lc, "*?[]") != NULL) {
+            php_error_docref(NULL, E_WARNING,
+                "guard: header name '%s' on line %d of %s contains glob "
+                "metacharacters; condition can never match",
+                name_lc, lineno, path);
+            free(name_lc);
+            return -1;
+        }
+    } else if (klen == 10 && memcmp(tok, "user_agent", 10) == 0) {
+        kind = GUARD_FIELD_USER_AGENT;
+    } else if (klen == 4 && memcmp(tok, "file", 4) == 0) {
+        kind = GUARD_FIELD_FILE;
+    } else if (klen == 14 && memcmp(tok, "backtrace_file", 14) == 0) {
+        kind = GUARD_FIELD_BT_FILE;
+    } else {
+        php_error_docref(NULL, E_WARNING,
+            "guard: unknown field '%.*s' on line %d of %s (supported: "
+            "header, header.<Name>, user_agent, file, backtrace_file)",
+            (int)klen, tok, lineno, path);
+        return -1;
+    }
+
+    if (r->condition_count >= r->condition_cap) {
+        ncap = r->condition_cap ? r->condition_cap * 2 : 4;
+        nc = realloc(r->conditions, sizeof(guard_condition) * ncap);
+        if (!nc) {
+            free(name_lc);
+            return -1;
+        }
+        r->conditions = nc;
+        r->condition_cap = ncap;
+    }
+    c = &r->conditions[r->condition_count++];
+    memset(c, 0, sizeof(*c));
+    c->kind = kind;
+    c->header_name_lc = name_lc;
+    c->pattern = strdup(val);
+    if (!c->pattern) {
+        r->condition_count--;
+        free(name_lc);
+        php_error_docref(NULL, E_WARNING,
+            "guard: out of memory parsing condition on line %d of %s",
+            lineno, path);
+        return -1;
+    }
+    if (strcmp(val, "*") == 0) {
+        c->match_all = 1;                /* explicit "*" -> no-op */
+    }
+    return 0;
+}
+
+/* Which context fields the loaded rules/whitelist actually need.
+ * Conditions with match_all=1 never force extraction. */
+static void guard_update_need_flags(void)
+{
+    int i, j;
+
+    guard_need_headers = 0;
+    guard_need_bt_file = 0;
+    for (i = 0; i < rules_count; i++) {
+        for (j = 0; j < rules[i].condition_count; j++) {
+            guard_condition *c = &rules[i].conditions[j];
+            if (c->match_all) continue;
+            if (c->kind == GUARD_FIELD_HEADER_ANY ||
+                c->kind == GUARD_FIELD_HEADER_NAMED ||
+                c->kind == GUARD_FIELD_USER_AGENT) {
+                atomic_store_explicit(&guard_need_headers, 1, memory_order_relaxed);
+            }
+            if (c->kind == GUARD_FIELD_BT_FILE) {
+                atomic_store_explicit(&guard_need_bt_file, 1, memory_order_relaxed);
+            }
+        }
+    }
+    for (i = 0; i < whitelist_count; i++) {
+        for (j = 0; j < whitelist[i].condition_count; j++) {
+            guard_condition *c = &whitelist[i].conditions[j];
+            if (c->match_all) continue;
+            if (c->kind == GUARD_FIELD_HEADER_ANY ||
+                c->kind == GUARD_FIELD_HEADER_NAMED ||
+                c->kind == GUARD_FIELD_USER_AGENT) {
+                atomic_store_explicit(&guard_need_headers, 1, memory_order_relaxed);
+            }
+            if (c->kind == GUARD_FIELD_BT_FILE) {
+                atomic_store_explicit(&guard_need_bt_file, 1, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+static void guard_hdr_map_dtor(zval *el)
+{
+    zend_string_release(Z_STR_P(el));
+}
+
+/* Display form of an HTTP_* server key suffix: "USER_AGENT" ->
+ * "User-Agent".  Only used for the serialized blob. */
+/* All-lowercase so blob patterns agree with named-header lookups. */
+static void guard_header_display_name(const char *raw, size_t rawlen,
+                                      char *out, size_t outsz)
+{
+    size_t o = 0;
+    size_t i;
+
+    for (i = 0; i < rawlen && o + 1 < outsz; i++) {
+        char ch = (raw[i] == '_') ? '-' : (char)tolower((unsigned char)raw[i]);
+        out[o++] = ch;
+    }
+    out[o] = '\0';
+}
+
+/* Build the per-request header blob ("Name: value\n...") and the
+ * lowercase-name map used by header.<Name>=... lookups.  Built lazily on
+ * the first header condition evaluation and cached for the whole request
+ * — never scan the raw _SERVER per condition. */
+static void guard_headers_build(void)
+{
+    zval *server;
+    smart_str blob = {0};
+    HashTable *map;
+    zend_string *k;
+    zval *v;
+
+    if (GUARD_G(hdr_built)) {
+        return;
+    }
+    GUARD_G(hdr_built) = 1;
+
+    ensure_server_loaded();
+    server = &PG(http_globals)[TRACK_VARS_SERVER];
+    if (!server || Z_TYPE_P(server) != IS_ARRAY) {
+        return;
+    }
+
+    map = emalloc(sizeof(HashTable));
+    zend_hash_init(map, 8, NULL, guard_hdr_map_dtor, 0);
+
+    ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(server), k, v) {
+        const char *kn;
+        const char *suffix;
+        size_t knlen, suflen, lo = 0, i;
+        char lc[256];
+        char disp[256];
+
+        if (!k || Z_TYPE_P(v) != IS_STRING) {
+            continue;
+        }
+        kn = ZSTR_VAL(k);
+        knlen = ZSTR_LEN(k);
+
+        if (knlen > 5 && memcmp(kn, "HTTP_", 5) == 0) {
+            suffix = kn + 5;
+            suflen = knlen - 5;
+        } else if (knlen == 12 && memcmp(kn, "CONTENT_TYPE", 12) == 0) {
+            suffix = kn;
+            suflen = 12;
+        } else if (knlen == 14 && memcmp(kn, "CONTENT_LENGTH", 14) == 0) {
+            suffix = kn;
+            suflen = 14;
+        } else {
+            continue;
+        }
+        if (suflen == 0 || suflen >= sizeof(lc)) {
+            continue;
+        }
+
+        for (i = 0; i < suflen; i++) {
+            char ch = (suffix[i] == '_') ? '-' : suffix[i];
+            lc[lo++] = (char)tolower((unsigned char)ch);
+        }
+        lc[lo] = '\0';
+
+        guard_header_display_name(suffix, suflen, disp, sizeof(disp));
+
+        smart_str_appendl(&blob, disp, strlen(disp));
+        smart_str_appendl(&blob, ": ", 2);
+        /* Strip CR/LF so one blob line is always exactly one line. */
+        {
+            const char *val = ZSTR_VAL(Z_STR_P(v));
+            size_t vlen = ZSTR_LEN(Z_STR_P(v));
+            for (size_t j = 0; j < vlen; j++) {
+                char ch = val[j];
+                if (ch != '\n' && ch != '\r') {
+                    smart_str_appendc(&blob, ch);
+                }
+            }
+        }
+        smart_str_appendc(&blob, '\n');
+
+        {
+            zval tmp;
+            ZVAL_STR(&tmp, zend_string_init(ZSTR_VAL(Z_STR_P(v)),
+                                            ZSTR_LEN(Z_STR_P(v)), 0));
+            zend_hash_str_update(map, lc, lo, &tmp);
+        }
+    } ZEND_HASH_FOREACH_END();
+
+    smart_str_0(&blob);
+    GUARD_G(hdr_blob) = blob.s ? blob.s : ZSTR_EMPTY_ALLOC();
+    GUARD_G(hdr_map)  = map;
+}
+
+/* Call context for field matching.  The expensive parts (headers) are
+ * cached per request; file comes from the same nearest-user-frame walk
+ * the logger uses; backtrace_file from the nearest backtrace frame. */
+typedef struct {
+    const char *file;            /* executed file, "(unknown)" fallback */
+    const char *user_agent;      /* raw User-Agent or NULL */
+    const char *backtrace_file;  /* nearest backtrace frame file or NULL */
+    char        bt_file_buf[4096];
+} guard_match_ctx;
+
+static const char *guard_backtrace_file(char *buf, size_t buflen)
+{
+    zval bt;
+    const char *found = NULL;
+
+    zend_fetch_debug_backtrace(&bt, 0, DEBUG_BACKTRACE_IGNORE_ARGS, 5);
+    if (Z_TYPE(bt) == IS_ARRAY) {
+        zval *frame;
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL(bt), frame) {
+            zval *fl;
+            if (Z_TYPE_P(frame) != IS_ARRAY) {
+                continue;
+            }
+            fl = zend_hash_str_find(Z_ARRVAL_P(frame),
+                                    "file", sizeof("file") - 1);
+            if (fl && Z_TYPE_P(fl) == IS_STRING) {
+                found = ZSTR_VAL(Z_STR_P(fl));
+                break;
+            }
+        } ZEND_HASH_FOREACH_END();
+    }
+    if (!found) {
+        zval_ptr_dtor(&bt);
+        return NULL;
+    }
+    snprintf(buf, buflen, "%s", found);
+    zval_ptr_dtor(&bt);
+    return buf;
+}
+
+static void guard_ctx_init(guard_match_ctx *ctx,
+                           zend_execute_data *execute_data,
+                           const char *alt_file)
+{
+    const char *file = alt_file;
+
+    if (!file) {
+        /* Walk up to the nearest USER frame (same loop as the logger). */
+        zend_execute_data *ex = execute_data;
+        while (ex) {
+            if (ex->func && ex->func->type == ZEND_USER_FUNCTION &&
+                ex->func->op_array.filename) {
+                file = ZSTR_VAL(ex->func->op_array.filename);
+                break;
+            }
+            ex = ex->prev_execute_data;
+        }
+    }
+    ctx->file = file ? file : "(unknown)";
+
+    ctx->user_agent     = NULL;
+    ctx->backtrace_file = NULL;
+
+    if (atomic_load_explicit(&guard_need_headers, memory_order_relaxed)) {
+        /* _SERVER may not be materialized yet (first hook of a request);
+         * force the auto-global binding before reading it. */
+        ensure_server_loaded();
+        zend_string *ua = get_server_var("HTTP_USER_AGENT");
+        ctx->user_agent = ua ? ZSTR_VAL(ua) : NULL;
+    }
+    if (atomic_load_explicit(&guard_need_bt_file, memory_order_relaxed)) {
+        ctx->backtrace_file = guard_backtrace_file(ctx->bt_file_buf,
+                                                   sizeof(ctx->bt_file_buf));
+    }
+}
+
+/* Resolve one condition's field value from the current context.  NULL
+ * means "field not available" (a non-"*" condition then fails). */
+static const char *guard_ctx_field(const guard_condition *c,
+                                   guard_match_ctx *ctx)
+{
+    switch (c->kind) {
+        case GUARD_FIELD_FILE:
+            return ctx->file;
+        case GUARD_FIELD_BT_FILE:
+            return ctx->backtrace_file;
+        case GUARD_FIELD_USER_AGENT:
+            return ctx->user_agent;
+        case GUARD_FIELD_HEADER_ANY: {
+            if (!guard_need_headers) {
+                return NULL;
+            }
+            guard_headers_build();
+            return GUARD_G(hdr_blob) ? ZSTR_VAL(GUARD_G(hdr_blob)) : NULL;
+        }
+        case GUARD_FIELD_HEADER_NAMED: {
+            zval *v;
+            if (!guard_need_headers || !c->header_name_lc) {
+                return NULL;
+            }
+            guard_headers_build();
+            if (!GUARD_G(hdr_map)) {
+                return NULL;
+            }
+            v = zend_hash_str_find(GUARD_G(hdr_map), c->header_name_lc,
+                                   strlen(c->header_name_lc));
+            return (v && Z_TYPE_P(v) == IS_STRING) ? ZSTR_VAL(Z_STR_P(v))
+                                                   : NULL;
+        }
+    }
+    return NULL;
+}
+
+static int guard_condition_match(const guard_condition *c,
+                                 guard_match_ctx *ctx)
+{
+    const char *value;
+
+    if (c->match_all) {
+        return 1;                        /* explicit "*" -> no-op */
+    }
+    value = guard_ctx_field(c, ctx);
+    if (!value) {
+        return 0;                        /* required field missing */
+    }
+    /* No FNM_PATHNAME: "*" also matches '/' inside paths.  Values are
+     * matched case-sensitively. */
+    return fnmatch(c->pattern, value, 0) == 0;
+}
+
+/* Args regex + every field condition of one rule/whitelist entry.  The
+ * caller has already matched the function name. */
+static int guard_rule_matches(const guard_rule *r, const char *args_str,
+                              guard_match_ctx *ctx)
+{
+    int i;
+
+    if (!r->regex_ok) {
+        return 0;
+    }
+    if (!r->is_wildcard &&
+        regexec(&r->regex, args_str, 0, NULL, 0) != 0) {
+        return 0;
+    }
+    for (i = 0; i < r->condition_count; i++) {
+        if (!guard_condition_match(&r->conditions[i], ctx)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static void guard_load_file(const char *path,
                                guard_rule **arr, int *cnt, int *cap)
 {
@@ -948,43 +1619,198 @@ static void guard_load_file(const char *path,
     size_t linecap = 0;
     ssize_t nread;
     int lineno = 0;
+    char *tokens[GUARD_MAX_RULE_TOKENS];
+
     while ((nread = getline(&line, &linecap, fp)) != -1) {
         lineno++;
         size_t len = strlen(line);
         while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r'))
             line[--len] = 0;
-        if (len == 0 || line[0] == '#') continue;
+        if (len == 0) continue;
 
-        char *sep = strchr(line, '\t');
-        if (!sep) sep = strchr(line, ' ');
-        if (!sep) continue;
-        *sep = 0;
-        char *func = line;
-        char *pat  = sep + 1;
-        while (*pat == ' ' || *pat == '\t') pat++;
-        if (!*func) continue;
+        /* A bare word with no separator is not a rule (historic
+         * behaviour: no <TAB|space> separator -> skipped). */
+        if (strpbrk(line, " \t") == NULL) continue;
+
+        int nt = guard_tokenize_rule(line, tokens, GUARD_MAX_RULE_TOKENS);
+        if (nt > GUARD_MAX_RULE_TOKENS) {
+            php_error_docref(NULL, E_WARNING,
+                "guard: line %d of %s has %d tokens (conditions capped at %d); "
+                "pattern portion will be joined, excess conditions rejected",
+                lineno, path, nt, GUARD_MAX_RULE_TOKENS);
+        }
+
+        if (nt < 0) {
+            php_error_docref(NULL, E_WARNING,
+                "guard: %s on line %d of %s; rule ignored",
+                nt == -2 ? "unterminated quote"
+                         : "token too long or out of memory",
+                lineno, path);
+            continue;
+        }
+        if (nt == 0) continue;           /* comment-only line */
+
+        /* Locate the first real condition token (carries '=').  Tokens
+         * before it that carry no '=' continue the unquoted pattern:
+         * the legacy format treated the whole rest of the line (spaces
+         * included) as the pattern, so unquoted legacy rules keep
+         * working.  Once a real condition appears, later tokens must be
+         * conditions too. */
+        int cond_start = nt;
+        for (int i = 2; i < nt; i++) {
+            if (strchr(tokens[i], '=') != NULL) {
+                cond_start = i;
+                break;
+            }
+        }
+
+        /* Build the argument pattern: tokens[1] plus legacy continuations
+         * joined with single spaces. */
+        /* Reject the common typo of writing a condition as the second
+         * token (forgetting the args pattern). A known-field LHS must
+         * never be compiled as an args regex. */
+        if (nt >= 2) {
+            const char *t1 = tokens[1];
+            const char *eq = strchr(t1, '=');
+            if (eq && eq != t1) {
+                size_t klen = (size_t)(eq - t1);
+                int looks_like_field = 0;
+                if ((klen == 6  && memcmp(t1, "header", 6) == 0) ||
+                    (klen > 7   && memcmp(t1, "header.", 7) == 0) ||
+                    (klen == 10 && memcmp(t1, "user_agent", 10) == 0) ||
+                    (klen == 4  && memcmp(t1, "file", 4) == 0) ||
+                    (klen == 14 && memcmp(t1, "backtrace_file", 14) == 0)) {
+                    looks_like_field = 1;
+                }
+                if (looks_like_field) {
+                    php_error_docref(NULL, E_WARNING,
+                        "guard: line %d of %s looks like a condition "
+                        "('%s') used as the args pattern; did you mean "
+                        "'%s * %s'? rule ignored",
+                        lineno, path, t1, tokens[0], t1);
+                    guard_free_tokens(tokens, nt);
+                    continue;
+                }
+            }
+        }
+        size_t plen = (nt >= 2) ? strlen(tokens[1]) : 0;
+        char *patbuf = malloc(plen + 1);
+        if (!patbuf) {
+            guard_free_tokens(tokens, nt);
+            continue;
+        }
+        if (nt >= 2) {
+            memcpy(patbuf, tokens[1], plen + 1);
+        } else {
+            patbuf[0] = '\0';            /* "func<ws>" -> empty pattern */
+        }
+        int oom = 0;
+        for (int i = 2; i < cond_start; i++) {
+            size_t tl = strlen(tokens[i]);
+            char *np = realloc(patbuf, plen + 1 + tl + 1);
+            if (!np) { oom = 1; break; }
+            patbuf = np;
+            patbuf[plen] = ' ';
+            memcpy(patbuf + plen + 1, tokens[i], tl + 1);
+            plen += 1 + tl;
+        }
+        if (oom) {
+            free(patbuf);
+            guard_free_tokens(tokens, nt);
+            continue;
+        }
 
         if (*cnt >= *cap) {
             *cap = *cap ? *cap * 2 : 64;
-            *arr = realloc(*arr, sizeof(guard_rule) * (*cap));
+            guard_rule *narr = realloc(*arr, sizeof(guard_rule) * (*cap));
+            if (!narr) {
+                free(patbuf);
+                guard_free_tokens(tokens, nt);
+                php_error_docref(NULL, E_WARNING,
+                    "guard: out of memory loading '%s'; rule ignored", path);
+                continue;
+            }
+            *arr = narr;
         }
-        guard_rule *r = &(*arr)[(*cnt)++];
+        guard_rule *r = &(*arr)[*cnt];
         memset(r, 0, sizeof(*r));
-        r->function_name = strdup(func);
-        r->pattern       = strdup(pat);
-        if (*pat == 0 || strcmp(pat, "*") == 0) {
+        r->function_name = strdup(tokens[0]);
+        r->pattern       = patbuf;
+        if (!r->function_name) {
+            guard_rule_clear(r);
+            guard_free_tokens(tokens, nt);
+            continue;
+        }
+
+        /* Warn on whitelist entries keyed on client-controlled fields.
+         * Headers and User-Agent are attacker-supplied; a whitelist match
+         * on them is a full bypass by construction. */
+        if (arr == &whitelist) {
+            for (int j = 0; j < r->condition_count; j++) {
+                guard_field_kind k = r->conditions[j].kind;
+                if (k == GUARD_FIELD_HEADER_ANY ||
+                    k == GUARD_FIELD_HEADER_NAMED ||
+                    k == GUARD_FIELD_USER_AGENT) {
+                    php_error_docref(NULL, E_WARNING,
+                        "guard: whitelist entry on line %d of %s uses "
+                        "client-controlled header/user_agent condition; "
+                        "any request can spoof it",
+                        lineno, path);
+                    break;
+                }
+            }
+        }
+
+        int cond_fail = 0;
+        for (int i = cond_start; i < nt; i++) {
+            if (i > cond_start && strchr(tokens[i], '=') == NULL) {
+                php_error_docref(NULL, E_WARNING,
+                    "guard: stray token '%s' after field conditions on "
+                    "line %d of %s; quote patterns containing spaces",
+                    tokens[i], lineno, path);
+                cond_fail = 1;
+                break;
+            }
+            if (guard_parse_condition(tokens[i], r, lineno, path) != 0) {
+                cond_fail = 1;
+                break;
+            }
+        }
+        if (cond_fail) {
+            /* Reject the whole line: a typo'd or malformed condition must
+             * never silently widen or drop a constraint. */
+            guard_rule_clear(r);
+            guard_free_tokens(tokens, nt);
+            continue;
+        }
+
+        if (r->pattern[0] == '\0' || strcmp(r->pattern, "*") == 0) {
             r->is_wildcard = 1; r->regex_ok = 1;
-        } else if (regcomp(&r->regex, pat, REG_EXTENDED | REG_NOSUB) == 0) {
+        } else if (regcomp(&r->regex, r->pattern,
+                           REG_EXTENDED | REG_NOSUB) == 0) {
             r->regex_ok = 1;
         } else {
             r->regex_ok = 0;
             php_error_docref(NULL, E_WARNING,
                 "guard: failed to compile regex on line %d of %s: function='%s' pattern='%s'",
-                lineno, path, func, pat);
+                lineno, path, r->function_name, r->pattern);
         }
+        (*cnt)++;
+        guard_free_tokens(tokens, nt);
     }
-    if(line) free(line);
+    if (line) free(line);
     fclose(fp);
+}
+
+/* Free rule_indices payloads stored in by_func_hash.
+ * Called by zend_hash_destroy via the dtor registered at init. */
+static void guard_rule_indices_dtor(zval *el)
+{
+    rule_indices *ri = Z_PTR_P(el);
+    if (ri) {
+        free(ri->indices);
+        free(ri);
+    }
 }
 
 static void guard_build_hash(void)
@@ -998,7 +1824,7 @@ static void guard_build_hash(void)
         }
     }
 
-    zend_hash_init(&by_func_hash, rules_count * 2, NULL, NULL, 0);
+    zend_hash_init(&by_func_hash, rules_count * 2, NULL, guard_rule_indices_dtor, 0);
     for (int i = 0; i < rules_count; i++) {
         const char *fn = rules[i].function_name;
         size_t fnlen = strlen(fn);
@@ -1065,26 +1891,57 @@ static void guard_load_rules(void)
     guard_free_rules();
     guard_load_file(GUARD_G(rules_file),     &rules,     &rules_count,     &rules_cap);
     guard_load_file(GUARD_G(whitelist_file), &whitelist, &whitelist_count, &whitelist_cap);
+    guard_update_need_flags();
     guard_build_hash();
     GUARD_UNLOCK();
 }
 
-static int guard_whitelist_allows(const char *func_name, const char *args_str)
+static int guard_whitelist_allows(const char *func_name, const char *args_str,
+                                  guard_match_ctx *ctx)
 {
     for (int i = 0; i < whitelist_count; i++) {
-        if (strcmp(whitelist[i].function_name, func_name) != 0) continue;
-        if (!whitelist[i].regex_ok) continue;
-        if (whitelist[i].is_wildcard ||
-            regexec(&whitelist[i].regex, args_str, 0, NULL, 0) == 0)
+        guard_rule *w = &whitelist[i];
+        /* Exact name or "*" (any function).  Conditions and the args
+         * pattern decide the rest. */
+        if (strcmp(w->function_name, func_name) != 0 &&
+            strcmp(w->function_name, "*") != 0) {
+            continue;
+        }
+        if (guard_rule_matches(w, args_str, ctx)) {
             return 1;
+        }
     }
     return 0;
 }
 
-static int guard_check_block(const char *func_name, const char *args_str,
-                                const char **matched_rule)
+/* store a private copy of the matched-rule text.  Previously the
+ * pointer handed to the caller went straight into rules[].pattern, which a
+ * concurrent rule reload (RINIT mtime auto-reload or guard_reload()) frees
+ * in another ZTS thread while the caller is still writing it to the log or
+ * formatting the error message — a use-after-free read.  Ownership: the
+ * caller receives a malloc'd string (possibly "") or NULL on allocation
+ * failure and must free() it; every call site already NULL-checks. */
+static void guard_rule_set(char **slot, const char *s)
 {
-    if (matched_rule) *matched_rule = "";
+    char *copy;
+
+    if (!slot) {
+        return;
+    }
+    copy = strdup(s ? s : "");
+    if (!copy) {
+        return;                      /* keep the previous value on OOM */
+    }
+    free(*slot);
+    *slot = copy;
+}
+
+static int guard_check_block(const char *func_name, const char *args_str,
+                                char **matched_rule,
+                                guard_match_ctx *ctx)
+{
+    if (matched_rule) *matched_rule = NULL;
+    guard_rule_set(matched_rule, "");
     zend_long mode = GUARD_G(mode);
 
     /* none / disabled — completely skip all checking and logging decisions */
@@ -1093,13 +1950,13 @@ static int guard_check_block(const char *func_name, const char *args_str,
     if (mode == GUARD_MODE_LOG) return 0;
     if (mode == GUARD_MODE_BLOCK_ALL) {
         GUARD_LOCK();
-        int wl = guard_whitelist_allows(func_name, args_str);
+        int wl = guard_whitelist_allows(func_name, args_str, ctx);
         GUARD_UNLOCK();
         if (wl) {
-            if (matched_rule) *matched_rule = "(whitelist)";
+            guard_rule_set(matched_rule, "(whitelist)");
             return 0;
         }
-        if (matched_rule) *matched_rule = "(block_all)";
+        guard_rule_set(matched_rule, "(block_all)");
         return 1;
     }
 
@@ -1108,23 +1965,23 @@ static int guard_check_block(const char *func_name, const char *args_str,
     if (rules_count == 0) {
         switch (GUARD_G(empty_rules_action)) {
             case GUARD_EMPTY_RULES_BLOCK:
-                if (matched_rule) *matched_rule = "(no_rules)";
+                guard_rule_set(matched_rule, "(no_rules)");
                 GUARD_UNLOCK();
                 return 1;
             case GUARD_EMPTY_RULES_LOG:
-                if (matched_rule) *matched_rule = "(no_rules)";
+                guard_rule_set(matched_rule, "(no_rules)");
                 GUARD_UNLOCK();
                 return 0;
             case GUARD_EMPTY_RULES_ALLOW:
             default:
-                if (matched_rule) *matched_rule = "";
+                guard_rule_set(matched_rule, "");
                 GUARD_UNLOCK();
                 return 0;
         }
     }
 
-    if (guard_whitelist_allows(func_name, args_str)) {
-        if (matched_rule) *matched_rule = "(whitelist)";
+    if (guard_whitelist_allows(func_name, args_str, ctx)) {
+        guard_rule_set(matched_rule, "(whitelist)");
         GUARD_UNLOCK();
         return 0;
     }
@@ -1138,10 +1995,8 @@ static int guard_check_block(const char *func_name, const char *args_str,
                 int idx = ri->indices[i];
                 if (idx < 0 || idx >= rules_count) continue;
                 guard_rule *r = &rules[idx];
-                if (!r->regex_ok) continue;
-                if (r->is_wildcard ||
-                    regexec(&r->regex, args_str, 0, NULL, 0) == 0) {
-                    if (matched_rule) *matched_rule = r->pattern;
+                if (guard_rule_matches(r, args_str, ctx)) {
+                    guard_rule_set(matched_rule, r->pattern);
                     blocked = 1;
                     break;
                 }
@@ -1153,10 +2008,8 @@ static int guard_check_block(const char *func_name, const char *args_str,
                  strcmp(rules[i].function_name, "*") != 0) {
                  continue;
              }
-            if (!rules[i].regex_ok) continue;
-            if (rules[i].is_wildcard ||
-                regexec(&rules[i].regex, args_str, 0, NULL, 0) == 0) {
-                if (matched_rule) *matched_rule = rules[i].pattern;
+            if (guard_rule_matches(&rules[i], args_str, ctx)) {
+                guard_rule_set(matched_rule, rules[i].pattern);
                 blocked = 1;
                 break;
             }
@@ -1213,6 +2066,19 @@ static FILE *guard_open_log(const char *path)
 
     int fd = open(path, flags, 0640);
     if (fd < 0) {
+        /* one-shot warning.  A permission problem (e.g. a
+         * logrotate "create" line with the wrong owner) must not silently
+         * disable guard logging for the lifetime of the process — the
+         * operator has to see it somewhere, and the PHP error log is the
+         * only channel left when the guard log itself is unwritable. */
+        static zend_bool open_warned = 0;
+        if (!open_warned) {
+            open_warned = 1;
+            php_error_docref(NULL, E_WARNING,
+                "guard: cannot open log file '%s': %s; guard logging is "
+                "disabled until the file can be opened",
+                path, strerror(errno));
+        }
         return NULL;
     }
 
@@ -1242,6 +2108,155 @@ static FILE *guard_open_log(const char *path)
         close(fd);
     }
     return fp;
+}
+
+/* --------------------------------------------------------------------- */
+/* CLI invocation context                                                */
+/* --------------------------------------------------------------------- */
+
+static zend_bool guard_is_cli_sapi(void)
+{
+    const char *name = sapi_module.name;
+    return name != NULL &&
+           (strcmp(name, "cli") == 0 || strcmp(name, "phpdbg") == 0);
+}
+
+/* Effective Unix user of the PHP process, e.g. "alice".
+ * If launched via sudo, note the invoking human as well:
+ * "root(sudo:alice)".  Uses getpwuid_r() so it is safe under ZTS. */
+static zend_string *guard_cli_user(void)
+{
+    uid_t uid = geteuid();
+    struct passwd pwbuf, *pw = NULL;
+    char pwstr[4096];
+
+    if (getpwuid_r(uid, &pwbuf, pwstr, sizeof(pwstr), &pw) == 0 &&
+        pw != NULL && pw->pw_name && pw->pw_name[0] != '\0') {
+
+        const char *sudo_user = getenv("SUDO_USER");
+        if (sudo_user && sudo_user[0] != '\0' &&
+            strcmp(sudo_user, pw->pw_name) != 0) {
+            char buf[512];
+            int n = snprintf(buf, sizeof(buf), "%s(sudo:%s)",
+                             pw->pw_name, sudo_user);
+            return zend_string_init(buf, n > 0 ? (size_t)n : 0, 0);
+        }
+        return zend_string_init(pw->pw_name, strlen(pw->pw_name), 0);
+    }
+
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "uid:%lu", (unsigned long)uid);
+    return zend_string_init(buf, n > 0 ? (size_t)n : 0, 0);
+}
+
+/* Entry-point script for a CLI invocation.
+ *   php /var/www/cron/job.php  -> "/var/www/cron/job.php"
+ *   php -r '...'               -> "Command line code" (or similar)
+ *   php -a                      -> "Standard input code"
+ * Returns a zend_string the caller owns, or NULL if nothing is set. */
+static zend_string *guard_cli_script(void)
+{
+    /* Primary: what CLI SAPI is actually executing. */
+    if (SG(request_info).path_translated &&
+        SG(request_info).path_translated[0] != '\0') {
+        const char *s = SG(request_info).path_translated;
+        return zend_string_init(s, strlen(s), 0);
+    }
+
+    /* Fallback: $_SERVER['SCRIPT_FILENAME'] when _SERVER is materialized. */
+    zend_string *sf = get_server_var("SCRIPT_FILENAME");
+    if (sf && ZSTR_LEN(sf) > 0) {
+        return zend_string_copy(sf);
+    }
+
+    /* Last resort: argv[0] (covers shebang wrappers, etc.). */
+    if (SG(request_info).argv &&
+        SG(request_info).argv[0] &&
+        SG(request_info).argv[0][0] != '\0') {
+        const char *s = SG(request_info).argv[0];
+        return zend_string_init(s, strlen(s), 0);
+    }
+
+    return NULL;
+}
+
+/* Best-effort parent process name (Linux only).  Useful to distinguish
+ * cron / shell / sudo / supervisord / php-fpm-triggered CLI. */
+static zend_string *guard_cli_parent(void)
+{
+#ifdef __linux__
+    pid_t ppid = getppid();
+    char path[64];
+    int pn = snprintf(path, sizeof(path), "/proc/%ld/comm", (long)ppid);
+    if (pn <= 0 || (size_t)pn >= sizeof(path)) {
+        return NULL;
+    }
+
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return NULL;
+    }
+
+    char buf[128];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (n == 0) {
+        return NULL;
+    }
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' ||
+                     buf[n - 1] == ' ')) {
+        n--;
+    }
+    if (n == 0) {
+        return NULL;
+    }
+    return zend_string_init(buf, n, 0);
+#else
+    return NULL;
+#endif
+}
+
+/* Append `[cli:user=…,script=…,parent=…]` to a smart_str.
+ * No-op when not running under a CLI SAPI.  The caller escapes the
+ * resulting string, so `=` `,` `:` `[` `]` pass through untouched. */
+static void guard_append_cli_context(smart_str *out)
+{
+    if (!guard_is_cli_sapi()) {
+        return;
+    }
+
+    zend_string *user   = guard_cli_user();
+    zend_string *script = guard_cli_script();
+    zend_string *parent = guard_cli_parent();
+
+    if (!user && !script && !parent) {
+        return;
+    }
+
+    smart_str_appendl(out, "[cli:", sizeof("[cli:") - 1);
+
+    int first = 1;
+    if (user) {
+        smart_str_appendl(out, "user=", sizeof("user=") - 1);
+        smart_str_append(out, user);
+        first = 0;
+    }
+    if (script) {
+        if (!first) smart_str_appendc(out, ',');
+        smart_str_appendl(out, "script=", sizeof("script=") - 1);
+        smart_str_append(out, script);
+        first = 0;
+    }
+    if (parent) {
+        if (!first) smart_str_appendc(out, ',');
+        smart_str_appendl(out, "parent=", sizeof("parent=") - 1);
+        smart_str_append(out, parent);
+    }
+    smart_str_appendc(out, ']');
+
+    if (user)   zend_string_release(user);
+    if (script) zend_string_release(script);
+    if (parent) zend_string_release(parent);
 }
 
 static void guard_write_log(
@@ -1312,8 +2327,20 @@ static void guard_write_log(
                                             rule_str ? strlen(rule_str) : 0);
 
     smart_str bt = {0};
-    if (GUARD_G(backtrace) && action_str && strcmp(action_str, "BLOCK") == 0) {
-        guard_format_backtrace(&bt);
+    if (GUARD_G(backtrace)) {
+        /* Frame list keeps its historic semantics: only on BLOCK. */
+        if (action_str && strcmp(action_str, "BLOCK") == 0) {
+            guard_format_backtrace(&bt);
+        }
+        /* For CLI, always append `[cli:user=…,script=…,parent=…]`
+         * so a console invocation is not just a bare `func@file:line`
+         * (or an empty column for LOG/ALLOW). */
+        if (guard_is_cli_sapi()) {
+            if (bt.s && ZSTR_LEN(bt.s) > 0) {
+                smart_str_appendl(&bt, " >> ", 4);
+            }
+            guard_append_cli_context(&bt);
+        }
         smart_str_0(&bt);
         if (bt.s) {
             zend_string *bt_esc = guard_escape(ZSTR_VAL(bt.s), ZSTR_LEN(bt.s));
@@ -1412,9 +2439,65 @@ static void guard_append_shell_normalized(smart_str *out,
                                           const char *s, size_t len)
 {
     int sq = 0, dq = 0;
+    int ansi = 0;   /* inside $'...' ANSI-C quoting */
 
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
+
+        /* decode ANSI-C quoting ($'...') the way bash/ksh do
+         * before the command is actually executed.  Previously the token
+         * was left verbatim, so $'c\x61t' never matched a block rule on
+         * "cat" while the shell still ran cat.  dash (no ANSI-C support)
+         * would have executed the literal text, so decoding it here is
+         * over-normalization for dash and therefore fail-safe. */
+        if (ansi) {
+            if (c == '\'') {
+                ansi = 0;
+                continue;
+            }
+            if (c == '\\' && i + 1 < len) {
+                unsigned char n = (unsigned char)s[++i];
+                if (n == 'x' && i + 2 < len &&
+                    isxdigit((unsigned char)s[i + 1]) &&
+                    isxdigit((unsigned char)s[i + 2])) {
+                    char h[3] = { s[i + 1], s[i + 2], 0 };
+                    smart_str_appendc(out, (char)strtoul(h, NULL, 16));
+                    i += 2;
+                } else if (n >= '0' && n <= '7') {
+                    unsigned int v = n - '0';
+                    int digits = 1;
+                    while (digits < 3 && i + 1 < len &&
+                           s[i + 1] >= '0' && s[i + 1] <= '7') {
+                        v = v * 8 + (unsigned)(s[++i] - '0');
+                        digits++;
+                    }
+                    smart_str_appendc(out, (char)v);
+                } else if (n == 'n' || n == 'r' || n == 't') {
+                    smart_str_appendc(out, ' ');   /* shell whitespace */
+                } else if (n == '\\' || n == '\'' || n == '"') {
+                    smart_str_appendc(out, (char)n);
+                } else if (n == 'a' || n == 'b' || n == 'e' || n == 'E' ||
+                           n == 'f' || n == 'v') {
+                    /* control chars: match POSIX [[:cntrl:]] rules */
+                    static const unsigned char ctl[] = {
+                        ['a'] = 0x07, ['b'] = 0x08, ['e'] = 0x1b,
+                        ['E'] = 0x1b, ['f'] = 0x0c, ['v'] = 0x0b
+                    };
+                    smart_str_appendc(out, (char)ctl[n]);
+                } else {
+                    /* unknown escape: bash keeps backslash and char */
+                    smart_str_appendc(out, '\\');
+                    smart_str_appendc(out, (char)n);
+                }
+                continue;
+            }
+            if (c == '\n' || c == '\r' || c == '\t') {
+                smart_str_appendc(out, ' ');
+                continue;
+            }
+            smart_str_appendc(out, (char)c);
+            continue;
+        }
 
         if (c == '\\' && !sq && i + 1 < len) {
             unsigned char n = (unsigned char)s[++i];
@@ -1444,6 +2527,15 @@ static void guard_append_shell_normalized(smart_str *out,
         if (c == '\'' && !dq) { sq = !sq; continue; }
         if (c == '"'  && !sq) { dq = !dq; continue; }
 
+        /* $' opens ANSI-C quoting outside any other quotes.
+         * Inside double or single quotes bash keeps $'...' literal, so
+         * leave it untouched there. */
+        if (!sq && !dq && c == '$' && i + 1 < len && s[i + 1] == '\'') {
+            ansi = 1;
+            i++;
+            continue;
+        }
+
         if (!sq && c == '$') {
             if (i + 6 <= len && memcmp(s + i, "${IFS}", 6) == 0) {
                 smart_str_appendc(out, ' ');
@@ -1467,6 +2559,44 @@ static void guard_append_shell_normalized(smart_str *out,
 
         smart_str_appendc(out, (char)c);
     }
+}
+
+/* Bounded rendering of array arguments so proc_open(['/bin/sh','-c',$cmd])
+ * and pcntl_exec argv become visible to rules. Depth and element caps
+ * prevent reintroducing unbounded capture. */
+static void guard_append_array_summary(smart_str *out, HashTable *ht, int depth)
+{
+    if (depth > 1 || zend_hash_num_elements(ht) == 0) {
+        smart_str_appendl(out, "<array>", 7);
+        return;
+    }
+    smart_str_appendc(out, '[');
+    int n = 0;
+    zval *el;
+    ZEND_HASH_FOREACH_VAL(ht, el) {
+        if (n > 0) smart_str_appendl(out, " ", 1);
+        if (n >= 8) {
+            smart_str_appendl(out, "...", 3);
+            break;
+        }
+        ZVAL_DEREF(el);
+        switch (Z_TYPE_P(el)) {
+            case IS_STRING:
+                smart_str_append(out, Z_STR_P(el));
+                break;
+            case IS_LONG:
+                smart_str_append_long(out, Z_LVAL_P(el));
+                break;
+            case IS_ARRAY:
+                guard_append_array_summary(out, Z_ARRVAL_P(el), depth + 1);
+                break;
+            default:
+                smart_str_appendl(out, "<value>", 7);
+                break;
+        }
+        n++;
+    } ZEND_HASH_FOREACH_END();
+    smart_str_appendc(out, ']');
 }
 
 static void guard_hook_generic(
@@ -1513,7 +2643,7 @@ static void guard_hook_generic(
                 smart_str_appendl(&args, "null", 4);
                 break;
             case IS_ARRAY:
-                smart_str_appendl(&args, "<array>", 7);
+                guard_append_array_summary(&args, Z_ARRVAL_P(arg), 0);
                 break;
             case IS_OBJECT:
                 smart_str_appendl(&args, "<object>", 8);
@@ -1530,8 +2660,26 @@ static void guard_hook_generic(
     smart_str_0(&args);
     const char *args_str = args.s ? ZSTR_VAL(args.s) : "";
 
-    const char *rule = "";
-    int block = guard_check_block(func_name, args_str, &rule);
+    /* bound the string that is regex-matched, shell-normalized
+     * and logged.  In blocking modes an oversize capture fails closed. */
+    int oversized = 0;
+    char *capped = NULL;
+    if (args.s && guard_args_oversize(ZSTR_LEN(args.s))) {
+        oversized = 1;
+        capped = guard_cap_args(ZSTR_VAL(args.s), ZSTR_LEN(args.s));
+        if (capped) {
+            args_str = capped;
+        }
+    }
+
+    /* One call context per hook invocation: shared by the raw-args and
+     * shell-normalized checks so headers/backtrace are built once. */
+    guard_match_ctx ctx;
+    guard_ctx_init(&ctx, execute_data, NULL);
+
+    /* rule text is a malloc'd copy owned by this caller. */
+    char *rule = NULL;
+    int block = guard_check_block(func_name, args_str, &rule, &ctx);
 
     if (!block && args.s && guard_is_shell_func(func_name)) {
         smart_str norm = {0};
@@ -1539,10 +2687,15 @@ static void guard_hook_generic(
         smart_str_0(&norm);
 
         if (norm.s && ZSTR_LEN(norm.s) > 0) {
-            const char *rule2 = "";
-            block = guard_check_block(func_name, ZSTR_VAL(norm.s), &rule2);
+            char *rule2 = NULL;
+            block = guard_check_block(func_name, ZSTR_VAL(norm.s), &rule2, &ctx);
             if (block) {
-                rule = rule2;
+                if (rule) {
+                    free(rule);
+                }
+                rule = rule2;            /* take ownership */
+            } else if (rule2) {
+                free(rule2);
             }
         }
         if (norm.s) {
@@ -1552,6 +2705,17 @@ static void guard_hook_generic(
 
     if (GUARD_G(mode) == GUARD_MODE_LOG) {
         block = 0;
+    }
+
+    /* fail closed on oversize captures in blocking modes.  A
+     * rule cannot be evaluated reliably against input beyond the cap, so
+     * the call is blocked instead of being allowed unanalyzed. */
+    if (!block && oversized &&
+        GUARD_G(mode) != GUARD_MODE_LOG &&
+        GUARD_G(mode) != GUARD_MODE_NONE) {
+        block = 1;
+        free(rule);
+        rule = strdup("(oversize_args)");
     }
 
     const char *action = block ? "BLOCK" : "LOG";
@@ -1569,12 +2733,22 @@ static void guard_hook_generic(
     if (args.s) {
         zend_string_release(args.s);
     }
+    if (capped) {
+        free(capped);
+    }
 
     if (block) {
         zend_throw_error(NULL,
             "guard: %s() blocked by rule '%s'",
             func_name, (rule && *rule) ? rule : "(block)");
+        if (rule) {
+            free(rule);
+        }
         RETURN_THROWS();
+    }
+
+    if (rule) {
+        free(rule);
     }
 
     orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
@@ -1608,8 +2782,29 @@ static zend_op_array *guard_compile_string(zval *source_string, char *filename)
     const char  *src = str ? ZSTR_VAL(str) : "";
     const char  *fname = filename ? filename : "(eval)";
 
-    const char *rule = "";
-    int block = guard_check_block("eval", src, &rule);
+    /* bound the eval source that is regex-matched and logged;
+     * fail closed on oversize input in blocking modes. */
+    int oversized = 0;
+    char *capped = NULL;
+    if (str && guard_args_oversize(ZSTR_LEN(str))) {
+        oversized = 1;
+        capped = guard_cap_args(src, ZSTR_LEN(str));
+        if (capped) {
+            src = capped;
+        }
+    }
+
+    guard_match_ctx ctx;
+    guard_ctx_init(&ctx, NULL, fname);
+
+    /* rule text is a malloc'd copy owned by this caller. */
+    char *rule = NULL;
+    int block = guard_check_block("eval", src, &rule, &ctx);
+    if (!block && oversized && GUARD_G(mode) != GUARD_MODE_LOG) {
+        block = 1;
+        free(rule);
+        rule = strdup("(oversize_args)");
+    }
     const char *action = guard_action_for(block);
 
     guard_write_log(GUARD_G(log_file), action, rule,
@@ -1621,12 +2816,15 @@ static zend_op_array *guard_compile_string(zval *source_string, char *filename)
                            "eval", src, NULL, fname, 0);
     }
     if (str) zend_string_release(str);
+    if (capped) free(capped);
 
     if (block) {
         zend_throw_error(NULL,
             "Security policy: eval() is blocked by guard");
+        if (rule) free(rule);
         return NULL;
     }
+    if (rule) free(rule);
     return orig_compile_string(source_string, filename);
 }
 #elif PHP_VERSION_ID < 80200
@@ -1640,8 +2838,29 @@ static zend_op_array *guard_compile_string(zend_string *source_string,
     const char *src   = ZSTR_VAL(source_string);
     const char *fname = filename ? filename : "(eval)";
 
-    const char *rule = "";
-    int block = guard_check_block("eval", src, &rule);
+    /* bound the eval source that is regex-matched and logged;
+     * fail closed on oversize input in blocking modes. */
+    int oversized = 0;
+    char *capped = NULL;
+    if (guard_args_oversize(ZSTR_LEN(source_string))) {
+        oversized = 1;
+        capped = guard_cap_args(src, ZSTR_LEN(source_string));
+        if (capped) {
+            src = capped;
+        }
+    }
+
+    guard_match_ctx ctx;
+    guard_ctx_init(&ctx, NULL, fname);
+
+    /* rule text is a malloc'd copy owned by this caller. */
+    char *rule = NULL;
+    int block = guard_check_block("eval", src, &rule, &ctx);
+    if (!block && oversized && GUARD_G(mode) != GUARD_MODE_LOG) {
+        block = 1;
+        free(rule);
+        rule = strdup("(oversize_args)");
+    }
     const char *action = guard_action_for(block);
 
     guard_write_log(GUARD_G(log_file), action, rule,
@@ -1653,11 +2872,15 @@ static zend_op_array *guard_compile_string(zend_string *source_string,
                            "eval", src, NULL, fname, 0);
     }
 
+    if (capped) free(capped);
+
     if (block) {
         zend_throw_error(NULL,
             "Security policy: eval() is blocked by guard");
+        if (rule) free(rule);
         return NULL;
     }
+    if (rule) free(rule);
     return orig_compile_string(source_string, filename);
 }
 #else
@@ -1672,8 +2895,29 @@ static zend_op_array *guard_compile_string(zend_string *source_string,
     const char *src   = ZSTR_VAL(source_string);
     const char *fname = filename ? filename : "(eval)";
 
-    const char *rule = "";
-    int block = guard_check_block("eval", src, &rule);
+    /* bound the eval source that is regex-matched and logged;
+     * fail closed on oversize input in blocking modes. */
+    int oversized = 0;
+    char *capped = NULL;
+    if (guard_args_oversize(ZSTR_LEN(source_string))) {
+        oversized = 1;
+        capped = guard_cap_args(src, ZSTR_LEN(source_string));
+        if (capped) {
+            src = capped;
+        }
+    }
+
+    guard_match_ctx ctx;
+    guard_ctx_init(&ctx, NULL, fname);
+
+    /* rule text is a malloc'd copy owned by this caller. */
+    char *rule = NULL;
+    int block = guard_check_block("eval", src, &rule, &ctx);
+    if (!block && oversized && GUARD_G(mode) != GUARD_MODE_LOG) {
+        block = 1;
+        free(rule);
+        rule = strdup("(oversize_args)");
+    }
     const char *action = guard_action_for(block);
 
     guard_write_log(GUARD_G(log_file), action, rule,
@@ -1685,11 +2929,15 @@ static zend_op_array *guard_compile_string(zend_string *source_string,
                            "eval", src, NULL, fname, 0);
     }
 
+    if (capped) free(capped);
+
     if (block) {
         zend_throw_error(NULL,
             "Security policy: eval() is blocked by guard");
+        if (rule) free(rule);
         return NULL;
     }
+    if (rule) free(rule);
     return orig_compile_string(source_string, filename, position);
 }
 #endif
@@ -1801,6 +3049,13 @@ static void guard_check_uncovered_sinks(void)
             "mail()/sendmail and the LD_PRELOAD surface.");
     }
 
+    /* mail() compiles to /usr/sbin/sendmail. The 5th parameter is a classic
+     * argument-injection vector. Not currently hooked. */
+    php_error_docref(NULL, E_WARNING,
+        "guard: mail() is not hooked; its 5th parameter (additional_parameters) "
+        "is a known sendmail argument-injection vector. Consider blocking "
+        "or carefully validating calls to mail().");
+
     if (GUARD_G(mode) != GUARD_MODE_BLOCK_PATTERN) {
         return;
     }
@@ -1885,6 +3140,11 @@ PHP_RINIT_FUNCTION(guard)
     GUARD_G(log_lines_this_request) = 0;
     GUARD_G(log_limit_reached) = 0;
 
+    /* Reset the per-request header cache for field conditions. */
+    GUARD_G(hdr_built) = 0;
+    GUARD_G(hdr_blob)  = NULL;
+    GUARD_G(hdr_map)   = NULL;
+
     guard_generate_request_id();
 
     /* Auto-reload when rules or whitelist file mtime changes */
@@ -1921,6 +3181,16 @@ PHP_RSHUTDOWN_FUNCTION(guard)
         zend_string_release(GUARD_G(request_id));
         GUARD_G(request_id) = NULL;
     }
+    if (GUARD_G(hdr_blob)) {
+        zend_string_release(GUARD_G(hdr_blob));
+        GUARD_G(hdr_blob) = NULL;
+    }
+    if (GUARD_G(hdr_map)) {
+        zend_hash_destroy(GUARD_G(hdr_map));
+        FREE_HASHTABLE(GUARD_G(hdr_map));
+        GUARD_G(hdr_map) = NULL;
+    }
+    GUARD_G(hdr_built) = 0;
     return SUCCESS;
 }
 

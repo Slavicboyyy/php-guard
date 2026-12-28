@@ -1,10 +1,11 @@
 <?php
 // Documents block_pattern's real limits with concrete payloads.
 //
-// Only the * cat rule is installed, so the ANSI-C bypass is visible.
-// A metachar rule like [;&|`$()<>] would catch the payload via its '$',
-// which is precisely what this test must NOT have in place for the
-// ANSI-C case to actually demonstrate a bypass.
+// Only the * cat rule is installed.  ANSI-C quoting ($'...') is decoded
+// by the normalizer, so those payloads are now caught.  A metachar
+// rule like [;&|`$()<>] would catch most payloads via their '$', which
+// is precisely what this test must NOT have in place for the plain
+// cat case to demonstrate that the * cat rule is load-bearing.
 //
 // Preconditions:
 //   -d guard.mode=block_pattern
@@ -75,16 +76,20 @@ list($t, $r) = try_exec('base64_decode("Y2F0IC9kZXYvbnVsbA==")',
 check('base64_decode to "cat /dev/null" still caught by * cat rule',
     $t && $r === 'cat');
 
-// ---- Bypass: ANSI-C quoting — shell decodes AFTER the hook ----
-// Guard sees the literal $'c\x61t' /dev/null.  Normalizer only handles
-// quote stripping and backslash/octal/hex escapes; it does not treat
-// $'...' as ANSI-C quoting.  Bash later decodes $'c\x61t' -> cat.
-// With only the * cat rule installed, no rule fires.
+// ---- Caught: ANSI-C quoting — normalizer decodes $'...'  ----
+// The normalizer now decodes ANSI-C quoting the way bash/ksh do before the
+// command is executed: $'c\x61t' and $'c\141t' are normalized to "cat",
+// so the * cat rule fires.  Previously this was a documented bypass.
 
 list($t, $r) = try_exec("\$'c\\x61t' /dev/null",
     function() { exec("\$'c\\x61t' /dev/null"); });
-check('ANSI-C quoting $\\\'c\\\\x61t\\\' /dev/null BYPASSES * cat rule',
-    !$t);
+check('ANSI-C hex $\\\'c\\\\x61t\\\' /dev/null is CAUGHT by * cat rule',
+    $t && $r === 'cat');
+
+list($t, $r) = try_exec("\$'c\\141t' /dev/null",
+    function() { exec("\$'c\\141t' /dev/null"); });
+check('ANSI-C octal $\\\'c\\\\141t\\\' /dev/null is CAUGHT by * cat rule',
+    $t && $r === 'cat');
 
 // ---- Bypass: rule weakness — metachar rule does not cover plain cmd ----
 // Demonstrate that a metachar-only rule cannot catch cat /dev/null on its
