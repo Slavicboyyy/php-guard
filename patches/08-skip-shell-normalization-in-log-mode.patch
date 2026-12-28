@@ -1,0 +1,31 @@
+diff --git a/docs/php-guard-documentation-en.md b/docs/php-guard-documentation-en.md
+index 04d5e6a..f255725 100644
+--- a/docs/php-guard-documentation-en.md
++++ b/docs/php-guard-documentation-en.md
+@@ -609,7 +609,7 @@ The primary script itself is compiled through the same hook: with `guard.include
+ - `request_id` is generated in RINIT as `<hex32>-<pid>-<nanoseconds>-<counter>` (128 random bits from `/dev/urandom`) and released in RSHUTDOWN.
+ - HTTP headers are cached per request: the cache is built lazily on the first `header`/`user_agent` condition evaluation of a request and freed in RSHUTDOWN; requests whose rules need no headers never build it.
+ - All special characters in arguments and rules are escaped before logging.
+-- Process-function calls are matched twice (raw and shell-normalized argument string); both are bounded by `guard.max_arg_length`.
++- Process-function calls are matched twice (raw and shell-normalized argument string) in `block_pattern` mode only; in `log`/`block_all` the normalized copy is never used and the pass is skipped. Both passes are bounded by `guard.max_arg_length`.
+ - ZTS mutex protects all rule-table mutations and lookups.
+ - An additional always-available mutex serializes log writes within a process.
+ - The module entry is registered as `"guard"`.
+diff --git a/guard.c b/guard.c
+index 9c14bd6..72ca09a 100644
+--- a/guard.c
++++ b/guard.c
+@@ -3023,7 +3023,12 @@ static void guard_hook_generic(
+     char *rule = NULL;
+     int block = guard_check_block(func_name, args_str, &rule, &ctx);
+ 
+-    if (!block && args.s && guard_is_shell_func(func_name)) {
++    /* Shell normalization exists only to defeat obfuscation for the rule
++     * engine.  In log mode nothing is ever blocked (the normalized copy
++     * would be discarded) and in block_all mode rules are never evaluated
++     * at all, so the pass is skipped outside block_pattern. */
++    if (!block && args.s && guard_is_shell_func(func_name) &&
++        GUARD_G(mode) == GUARD_MODE_BLOCK_PATTERN) {
+         smart_str norm = {0};
+         guard_append_shell_normalized(&norm, args_str, strlen(args_str));
+         smart_str_0(&norm);

@@ -1,0 +1,511 @@
+diff --git a/README.md b/README.md
+index 7b8c6a0..1d2cf20 100644
+--- a/README.md
++++ b/README.md
+@@ -8,6 +8,7 @@ It supports PHP 7.0 through 8.7 (including the current git master).
+ ## Features
+ 
+ - Hooks dangerous functions: `exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`, `putenv`, `dl`, `assert`, `mail`, `mb_send_mail`, and `eval()`.
++- **Log-only visibility hooks** (off by default): `guard.include_hook=1` records `include`/`require` of attacker-controlled paths (stream wrappers such as `php://filter`, `/tmp` staging) in the guard log — the log line shows *which* attacker path got executed; `guard.error_log_hook=1` records `error_log()` calls. Both never block, so they cannot take down a busy application.
+ - Operating modes: `log`, `block_all` (unconditionally blocks before any regex — the only bypass-resistant mode), `block_pattern`, plus explicit `none`/`disabled`.
+ - Secure directory policy system (`guard.policy_dir`) for per-path overrides (longest prefix match; loaded at MINIT with ownership checks and `O_NOFOLLOW`).
+ - **Extended rule / whitelist syntax**: optional `field=pattern` conditions after the function and argument pattern. Supported fields: `file`, `backtrace_file`, `header`, `header.<Name>`, `user_agent`. Glob wildcards (`*`) and quoted values supported. Conditions are ANDed. Fully backward compatible with classic two-token rules.
+diff --git a/docs/php-guard-documentation-en.md b/docs/php-guard-documentation-en.md
+index 9b2fc0a..1d45d77 100644
+--- a/docs/php-guard-documentation-en.md
++++ b/docs/php-guard-documentation-en.md
+@@ -173,6 +173,8 @@ guard.allow_runtime_reload=0
+ guard.max_log_lines_per_request=1000
+ guard.max_log_size=104857600
+ guard.max_arg_length=65536
++guard.include_hook=0
++guard.error_log_hook=0
+ ```
+ 
+ All settings are `PHP_INI_SYSTEM` (including `guard.mode`). Directory-specific overrides are handled by policy files, not `.user.ini`.
+@@ -191,6 +193,8 @@ Default values:
+ - `guard.max_log_lines_per_request` → `1000`
+ - `guard.max_log_size` → `104857600` (100 MiB)
+ - `guard.max_arg_length` → `65536` (64 KiB)
++- `guard.include_hook` → `0` (off; `1` enables log-only include/require visibility)
++- `guard.error_log_hook` → `0` (off; `1` enables log-only error_log() visibility)
+ 
+ `guard.empty_rules_action` controls what happens in `block_pattern` mode when no usable rules are loaded:
+ 
+@@ -406,6 +410,17 @@ Hardening built into the notifier:
+ - **Markdown escaping** — every field interpolated into the WeCom markdown message is escaped, so a crafted `User-Agent`/`REMOTE_ADDR` cannot inject markdown into the admin's WeCom client.
+ - **Backpressure** — a full internal queue drops events with a rate-limited warning instead of blocking or growing unbounded.
+ 
++## Log-only visibility hooks (include/require, error_log)
++
++Two opt-in hooks extend the audit trail to the remaining RCE entry paths without taking any blocking decision:
++
++- **`guard.include_hook=1`** — hooks `zend_compile_file`, the compile step of every `include`/`require`. Each included path is checked against (a) a built-in indicator set (`"://"` — catches `php://input`, `php://filter`, `data://`, `phar://`, `zip://`, remote URLs — `/tmp/`, `/dev/shm`, `/proc/`) and (b) any loaded rules whose function name is `include`. A hit is recorded as a `LOG` line with the function name `include`, the path as the argument, and the matched rule or `(include_indicator:…)`. This shows **which attacker-controlled file was executed** — the usual webshell entry path — complementing the exec-family hooks that show what the shell then *did*.
++- **`guard.error_log_hook=1`** — hooks `error_log()` (log-only; `error_log(..., 1, ...)` is the remaining `putenv()`/`LD_PRELOAD` chain receiver). Every call is recorded as a `LOG` line.
++
++Both are OFF by default and never block, regardless of `guard.mode` (except `none`, which disables them too). Cost when enabled: a few `strstr` calls plus one rule evaluation per include (~1–5 µs), and one log write per recorded call. When disabled, the only cost is one boolean check.
++
++The primary script itself is compiled through the same hook: with `guard.include_hook=1` you get one `include` line per request naming the entry script. Silence it with a whitelist-free accept (it is log-only) or by not enabling the hook.
++
+ ## Performance
+ 
+ | Operation                          | Approx. cost          | Notes                                      |
+@@ -555,7 +570,18 @@ Backtrace is limited to 5 frames and ignores arguments. It is intended for ident
+ 
+ `request_id` is generated in RINIT as `<32 hex digits>-<pid>-<nanoseconds>-<counter>`; the hex portion is 128 random bits from `/dev/urandom` (on systems without it, a weaker pid/time/clock/rand mix is used). With urandom this is unique across workers and hosts for practical purposes. On the no-urandom fallback path, treat `request_id` as a correlation aid, not a globally unique primary key.
+ 
+-### Performance for the new caps
++### Log-only visibility hooks (include/require, error_log)
++
++Two opt-in hooks extend the audit trail to the remaining RCE entry paths without taking any blocking decision:
++
++- **`guard.include_hook=1`** — hooks `zend_compile_file`, the compile step of every `include`/`require`. Each included path is checked against (a) a built-in indicator set (`"://"` — catches `php://input`, `php://filter`, `data://`, `phar://`, `zip://`, remote URLs — `/tmp/`, `/dev/shm`, `/proc/`) and (b) any loaded rules whose function name is `include`. A hit is recorded as a `LOG` line with the function name `include`, the path as the argument, and the matched rule or `(include_indicator:…)`. This shows **which attacker-controlled file was executed** — the usual webshell entry path — complementing the exec-family hooks that show what the shell then *did*.
++- **`guard.error_log_hook=1`** — hooks `error_log()` (log-only; `error_log(..., 1, ...)` is the remaining `putenv()`/`LD_PRELOAD` chain receiver). Every call is recorded as a `LOG` line.
++
++Both are OFF by default and never block, regardless of `guard.mode` (except `none`, which disables them too). Cost when enabled: a few `strstr` calls plus one rule evaluation per include (~1–5 µs), and one log write per recorded call. When disabled, the only cost is one boolean check.
++
++The primary script itself is compiled through the same hook: with `guard.include_hook=1` you get one `include` line per request naming the entry script. Silence it with a whitelist-free accept (it is log-only) or by not enabling the hook.
++
++## Performance for the new caps
+ 
+ `guard.max_log_lines_per_request` and `guard.max_log_size` add an integer compare per log write and one `fstat()` per `guard_open_log()` call. The `fstat()` on every write is negligible on local filesystems but adds a syscall per hooked call. In high-rate `log` mode, consider setting `max_log_lines_per_request` low (e.g. 50) to reduce the total write rate. `guard.max_arg_length` bounds the worst-case per-call capture work (stringify + escape + regex), which is the more important cap under a flood.
+ 
+diff --git a/guard.c b/guard.c
+index 54d5480..675a24d 100644
+--- a/guard.c
++++ b/guard.c
+@@ -196,6 +196,13 @@ static guard_rule *whitelist       = NULL;
+ static int            whitelist_count = 0;
+ static int            whitelist_cap   = 0;
+ 
++/* Set when any loaded rule's function name is exactly "include" (used by
++ * the log-only include/require visibility hook; recomputed on every rule
++ * load).  When no include rules exist the hook only logs paths that hit
++ * a built-in suspicious-path indicator; when include rules exist they are
++ * evaluated in full. */
++static int guard_include_rules_present = 0;
++
+ static atomic_int guard_need_headers = 0;
+ static atomic_int guard_need_bt_file = 0;
+ 
+@@ -238,6 +245,8 @@ ZEND_BEGIN_MODULE_GLOBALS(guard)
+     zend_long    max_log_lines_per_request;
+     zend_long    max_log_size;
+     zend_long    max_arg_length;
++    zend_bool    include_hook;    /* log-only visibility for include/require */
++    zend_bool    error_log_hook; /* log-only visibility for error_log()     */
+     zend_long    log_lines_this_request;
+     zend_bool    log_limit_reached;
+     zend_string *request_id;
+@@ -271,6 +280,8 @@ PHP_GINIT_FUNCTION(guard)
+     guard_globals->max_log_lines_per_request = 1000;
+     guard_globals->max_log_size = 104857600;   /* 100 MB */
+     guard_globals->max_arg_length = 65536;     /* 64 KB */
++    guard_globals->include_hook   = 0;
++    guard_globals->error_log_hook = 0;
+     guard_globals->log_lines_this_request = 0;
+     guard_globals->log_limit_reached = 0;
+     guard_globals->request_id     = NULL;
+@@ -329,6 +340,18 @@ PHP_INI_BEGIN()
+     STD_PHP_INI_ENTRY("guard.max_arg_length", "65536",
+                       PHP_INI_SYSTEM, OnUpdateLong,
+                       max_arg_length, zend_guard_globals, guard_globals)
++    /* Log-only visibility hooks.  Both are OFF by default: include is on
++     * the hot path of every framework request, and error_log() is used
++     * for ordinary diagnostics.  When enabled they only record calls in
++     * the guard log; they never block and ignore the mode (except none).
++     * Rules with the function name "include" shape what gets logged for
++     * include/require; error_log calls are logged unconditionally. */
++    STD_PHP_INI_ENTRY("guard.include_hook", "0",
++                      PHP_INI_SYSTEM, OnUpdateBool,
++                      include_hook, zend_guard_globals, guard_globals)
++    STD_PHP_INI_ENTRY("guard.error_log_hook", "0",
++                      PHP_INI_SYSTEM, OnUpdateBool,
++                      error_log_hook, zend_guard_globals, guard_globals)
+ PHP_INI_END()
+ 
+ static int guard_random_bytes(void *buf, size_t len)
+@@ -1903,6 +1926,15 @@ static void guard_load_rules(void)
+     guard_load_file(GUARD_G(rules_file),     &rules,     &rules_count,     &rules_cap);
+     guard_load_file(GUARD_G(whitelist_file), &whitelist, &whitelist_count, &whitelist_cap);
+     guard_update_need_flags();
++
++    guard_include_rules_present = 0;
++    for (int i = 0; i < rules_count; i++) {
++        if (strcmp(rules[i].function_name, "include") == 0) {
++            guard_include_rules_present = 1;
++            break;
++        }
++    }
++
+     guard_build_hash();
+     GUARD_UNLOCK();
+ }
+@@ -2444,7 +2476,8 @@ typedef void (*zif_handler)(INTERNAL_FUNCTION_PARAMETERS);
+ #define GUARD_HOOK_ASSERT        9
+ #define GUARD_HOOK_MAIL          10
+ #define GUARD_HOOK_MB_SEND_MAIL  11
+-#define GUARD_HOOK_COUNT         12
++#define GUARD_HOOK_ERROR_LOG     12
++#define GUARD_HOOK_COUNT         13
+ 
+ static zif_handler  orig_handlers[GUARD_HOOK_COUNT];
+ static const char  *hooked_names[GUARD_HOOK_COUNT];
+@@ -2639,7 +2672,8 @@ static void guard_append_array_summary(smart_str *out, HashTable *ht, int depth)
+ static void guard_hook_generic(
+     INTERNAL_FUNCTION_PARAMETERS,
+     const char *func_name,
+-    zif_handler orig_handler
++    zif_handler orig_handler,
++    int logonly
+ )
+ {
+     if (GUARD_G(mode) == GUARD_MODE_DISABLED ||
+@@ -2648,6 +2682,14 @@ static void guard_hook_generic(
+         return;
+     }
+ 
++    /* Log-only hooks (error_log visibility): when disabled they cost one
++     * boolean check and nothing else.  When enabled the call is recorded
++     * but never blocked and never rule-checked. */
++    if (logonly && !GUARD_G(error_log_hook)) {
++        orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
++        return;
++    }
++
+     smart_str args = {0};
+     uint32_t argc = ZEND_CALL_NUM_ARGS(execute_data);
+ 
+@@ -2709,6 +2751,20 @@ static void guard_hook_generic(
+         }
+     }
+ 
++    if (logonly) {
++        /* Visibility only: record the call and pass it through untouched. */
++        guard_write_log(GUARD_G(log_file), "LOG", "", func_name,
++                        args_str, execute_data, NULL, 0);
++        if (args.s) {
++            zend_string_release(args.s);
++        }
++        if (capped) {
++            free(capped);
++        }
++        orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
++        return;
++    }
++
+     /* One call context per hook invocation: shared by the raw-args and
+      * shell-normalized checks so headers/backtrace are built once. */
+     guard_match_ctx ctx;
+@@ -2794,8 +2850,135 @@ static void guard_hook_generic(
+ #define DEFINE_HOOK(name, idx) \
+     static void hook_##name(INTERNAL_FUNCTION_PARAMETERS) { \
+         guard_hook_generic(INTERNAL_FUNCTION_PARAM_PASSTHRU, \
+-                              #name, orig_handlers[idx]); \
++                              #name, orig_handlers[idx], 0); \
++    }
++
++/* --------------------------------------------------------------------- */
++/* Log-only include/require visibility (guard.include_hook=1)             */
++/* --------------------------------------------------------------------- */
++
++/* zend_file_handle::filename became zend_string * in PHP 8.1. */
++static const char *guard_fh_filename(zend_file_handle *fh)
++{
++#if PHP_VERSION_ID >= 80100
++    return fh->filename ? ZSTR_VAL(fh->filename) : NULL;
++#else
++    return fh->filename;
++#endif
++}
++
++static zend_op_array *(*orig_compile_file)(zend_file_handle *, int) = NULL;
++
++/* Built-in suspicious-path indicators for include/require.  Cheap strstr
++ * prefilter: a scheme marker (php://, data://, phar://, zip://, http:// …)
++ * or a short-lived filesystem location commonly used to stage webshells.
++ * When include rules exist the full rule set also runs; without include
++ * rules the indicator alone is logged (rule text "(<indicator>)"). */
++static const char *guard_include_indicators[] = {
++    "://",       /* php://input, php://filter, data://, phar://, zip://, http:// ... */
++    "/tmp/",
++    "/dev/shm",
++    "/proc/",
++};
++#define GUARD_INCLUDE_INDICATORS     (sizeof(guard_include_indicators) / sizeof(guard_include_indicators[0]))
++
++static const char *guard_include_indicator(const char *path)
++{
++    for (size_t i = 0; i < GUARD_INCLUDE_INDICATORS; i++) {
++        if (strstr(path, guard_include_indicators[i]) != NULL) {
++            return guard_include_indicators[i];
++        }
++    }
++    return NULL;
++}
++
++/* Evaluate the rules named "include" against the included path.
++ * Returns a malloc'd copy of the matched rule text (caller frees), or
++ * NULL when no include rule matches.  Log-only by construction: this is
++ * never used for a block decision. */
++static char *guard_include_rule_match(const char *path,
++                                      guard_match_ctx *ctx)
++{
++    GUARD_LOCK();
++    for (int i = 0; i < rules_count; i++) {
++        guard_rule *r = &rules[i];
++        if (strcmp(r->function_name, "include") != 0) {
++            continue;
++        }
++        if (guard_rule_matches(r, path, ctx)) {
++            char *copy = strdup(r->pattern ? r->pattern : "");
++            GUARD_UNLOCK();
++            return copy;
++        }
+     }
++    GUARD_UNLOCK();
++    return NULL;
++}
++
++/* The "file" column for an include log line: the file doing the include,
++ * walked from the executor (the include opcode runs in the includer's
++ * frame).  NULL for the primary script, where the included path itself
++ * is used. */
++static const char *guard_includer_file(void)
++{
++    zend_execute_data *ex = EG(current_execute_data);
++    while (ex) {
++        if (ex->func && ex->func->type == ZEND_USER_FUNCTION &&
++            ex->func->op_array.filename) {
++            return ZSTR_VAL(ex->func->op_array.filename);
++        }
++        ex = ex->prev_execute_data;
++    }
++    return NULL;
++}
++
++static zend_op_array *guard_compile_file(zend_file_handle *handle, int type)
++{
++    if (!GUARD_G(include_hook) || GUARD_G(mode) == GUARD_MODE_NONE) {
++        return orig_compile_file(handle, type);
++    }
++
++    const char *fn = guard_fh_filename(handle);
++    if (fn && *fn) {
++        const char *indicator = guard_include_indicator(fn);
++        const char *alt_file = guard_includer_file();
++        char *rule = NULL;
++
++        if (guard_include_rules_present) {
++            guard_match_ctx ctx;
++            guard_ctx_init(&ctx, NULL, alt_file ? alt_file : fn);
++            rule = guard_include_rule_match(fn, &ctx);
++        }
++
++        /* Log-only visibility: the indicator, a matching include rule,
++         * or both when rules are present. */
++        if (indicator || rule) {
++            char rulebuf[64];
++            const char *rule_str;
++            if (rule) {
++                rule_str = rule;
++            } else {
++                snprintf(rulebuf, sizeof(rulebuf), "(include_indicator:%s)",
++                         indicator);
++                rule_str = rulebuf;
++            }
++            guard_write_log(GUARD_G(log_file), "LOG", rule_str, "include",
++                            fn, NULL, alt_file, 0);
++        }
++        if (rule) {
++            free(rule);
++        }
++    }
++
++    return orig_compile_file(handle, type);
++}
++
++/* Log-only hook: error_log() visibility (guard.error_log_hook=1). */
++static void hook_error_log(INTERNAL_FUNCTION_PARAMETERS)
++{
++    guard_hook_generic(INTERNAL_FUNCTION_PARAM_PASSTHRU, "error_log",
++                      orig_handlers[GUARD_HOOK_ERROR_LOG], 1);
++}
+ 
+ DEFINE_HOOK(exec,         GUARD_HOOK_EXEC)
+ DEFINE_HOOK(system,       GUARD_HOOK_SYSTEM)
+@@ -3152,12 +3335,13 @@ PHP_MINIT_FUNCTION(guard)
+ 
+     const char *names[GUARD_HOOK_COUNT] = {
+         "exec","system","shell_exec","passthru","proc_open",
+-        "popen","pcntl_exec","putenv","dl","assert","mail","mb_send_mail"
++        "popen","pcntl_exec","putenv","dl","assert","mail","mb_send_mail",
++        "error_log"
+     };
+     zif_handler hooks[GUARD_HOOK_COUNT] = {
+         hook_exec, hook_system, hook_shell_exec, hook_passthru, hook_proc_open,
+         hook_popen, hook_pcntl_exec, hook_putenv, hook_dl, hook_assert,
+-        hook_mail, hook_mb_send_mail
++        hook_mail, hook_mb_send_mail, hook_error_log
+     };
+     for (int i = 0; i < GUARD_HOOK_COUNT; i++) {
+         /* mail() is core and always present.  mb_send_mail() may not be
+@@ -3168,6 +3352,9 @@ PHP_MINIT_FUNCTION(guard)
+ 
+     orig_compile_string = zend_compile_string;
+     zend_compile_string = guard_compile_string;
++
++    orig_compile_file = zend_compile_file;
++    zend_compile_file = guard_compile_file;
+     return SUCCESS;
+ }
+ 
+@@ -3175,7 +3362,8 @@ PHP_MSHUTDOWN_FUNCTION(guard)
+ {
+     const char *names[GUARD_HOOK_COUNT] = {
+         "exec","system","shell_exec","passthru","proc_open",
+-        "popen","pcntl_exec","putenv","dl","assert","mail","mb_send_mail"
++        "popen","pcntl_exec","putenv","dl","assert","mail","mb_send_mail",
++        "error_log"
+     };
+     for (int i = 0; i < GUARD_HOOK_COUNT; i++) {
+         zend_function *func = zend_hash_str_find_ptr(
+@@ -3184,6 +3372,7 @@ PHP_MSHUTDOWN_FUNCTION(guard)
+             func->internal_function.handler = orig_handlers[i];
+     }
+     if (orig_compile_string) zend_compile_string = orig_compile_string;
++    if (orig_compile_file)   zend_compile_file   = orig_compile_file;
+     guard_free_rules();
+     guard_free_dir_policies();
+     if (guard_base_allow_log_file) {
+diff --git a/packaging/rules.conf b/packaging/rules.conf
+index eeba9ad..f14d609 100644
+--- a/packaging/rules.conf
++++ b/packaging/rules.conf
+@@ -57,4 +57,12 @@ eval        \$\(
+ eval        (base64_decode|gzinflate|gzuncompress|str_rot13|hex2bin|convert_uudecode|create_function)[[:space:]]*\(
+ eval        (include|require)(_once)?[[:space:]]*\(?[[:space:]]*\$_
+ eval        php://(input|filter)
+-eval        \$_(GET|POST|REQUEST|COOKIE|SERVER)\b
+\ No newline at end of file
++eval        \$_(GET|POST|REQUEST|COOKIE|SERVER)\b
++
++# Log-only include/require visibility (enable with guard.include_hook=1).
++# These rules NEVER block; they decide which included paths are logged in
++# addition to the built-in indicators ("://" wrappers, /tmp/, /dev/shm,
++# /proc/).  Typical staging locations for uploaded webshells:
++include        php://(input|filter)
++include        data://|expect://|zip://|phar://
++include        (^|/)(uploads|wp-content/uploads|files|cache|tmp)/[^/]*\.php$
+\ No newline at end of file
+diff --git a/tests/test_include_hook.php b/tests/test_include_hook.php
+new file mode 100644
+index 0000000..6c1bf41
+--- /dev/null
++++ b/tests/test_include_hook.php
+@@ -0,0 +1,105 @@
++<?php
++// tests/test_include_hook.php
++//
++// Log-only visibility hooks:
++//  - guard.include_hook=1: include/require of attacker-controlled paths
++//    (stream wrappers php://filter, /tmp staging, ...) is recorded in the
++//    guard log.  Never blocks; runs on top of mode=log.
++//  - guard.error_log_hook=1: error_log() calls are recorded.  Never blocks.
++//
++// Requires:
++//   -d guard.mode=log
++//   -d guard.include_hook=1
++//   -d guard.error_log_hook=1
++//   -d guard.allow_runtime_reload=1
++//   -d guard.log_file=<temp>
++//   -d guard.policy_owner=<uid of the test user> (same for group)
++
++$rules_path     = ini_get('guard.rules_file');
++$whitelist_path = ini_get('guard.whitelist_file');
++$log_path       = ini_get('guard.log_file');
++
++if ($rules_path === '' || $rules_path === false) {
++    fwrite(STDERR, "test: guard.rules_file not set\n");
++    exit(2);
++}
++
++/* Work dir OUTSIDE the system temp dir: every path under /tmp/ trips
++ * the built-in indicator, and the rule-only cases must not. */
++$work = __DIR__ . '/guard-include-work-' . getmypid();
++$staged = sys_get_temp_dir() . '/guard-include-staged-' . getmypid() . '.php';
++@mkdir($work . '/guarded', 0755, true);
++file_put_contents($work . '/guarded/inside.php',
++                  "<?php echo 'guarded-ok';\n");
++file_put_contents($work . '/plain.php', "<?php echo 'plain-ok';\n");
++file_put_contents($staged, "<?php echo 'staged-ok';\n");
++
++/* One include rule ("guarded/") plus the built-in indicators. */
++file_put_contents($rules_path,
++    "include\t(^|/)guarded/\n");
++file_put_contents($whitelist_path, "");
++
++guard_reload();
++
++$passed = 0; $failed = 0;
++function check(string $desc, bool $ok) {
++    global $passed, $failed;
++    if ($ok) { echo "PASS: $desc\n"; $passed++; }
++    else     { echo "FAIL: $desc\n"; $failed++; }
++}
++
++/* 1. include of a path matching an "include" rule is logged with the
++ *    rule text (no indicator needed). */
++ob_start();
++require $work . '/guarded/inside.php';
++ob_end_clean();
++$log = file_get_contents($log_path);
++check('include matching an include rule is logged with the rule text',
++      strpos($log, '| include | ' . $work . '/guarded/inside.php |') !== false);
++
++/* 2. include of a /tmp-staged file is logged via the built-in indicator,
++ *    even though no rule matches. */
++ob_start();
++require $staged;
++ob_end_clean();
++$log = file_get_contents($log_path);
++check('include from /tmp staging path is logged with the indicator',
++      strpos($log, '| include | ' . $staged . ' |') !== false &&
++      strpos($log, '(include_indicator:/tmp/)') !== false);
++
++/* 3. plain include (no indicator, no rule match) is NOT logged.
++ *    Only assertable when the test directory itself does not trip a
++ *    built-in indicator (a checkout under /tmp/ would). */
++$work_hits_indicator = strpos($work, '/tmp/') !== false ||
++                       strpos($work, '://') !== false ||
++                       strpos($work, '/dev/shm') !== false ||
++                       strpos($work, '/proc/') !== false;
++if ($work_hits_indicator) {
++    echo "SKIP: benign include not logged (test dir trips an indicator)\n";
++} else {
++    ob_start();
++    require $work . '/plain.php';
++    ob_end_clean();
++    $log2 = file_get_contents($log_path);
++    check('benign include is not logged',
++          strpos($log2, '| include | ' . $work . '/plain.php |') === false);
++}
++
++/* 4. includes never block, even in blocking modes is out of scope here
++ *    (log-only by construction); sanity: the require above worked. */
++
++/* 5. error_log() is recorded when guard.error_log_hook=1. */
++@error_log('include-hook-test', 3, $work . '/err.txt');
++$log3 = file_get_contents($log_path);
++check('error_log() call is logged',
++      strpos($log3, '| error_log | include-hook-test, 3, ') !== false);
++
++@unlink($work . '/guarded/inside.php');
++@unlink($work . '/plain.php');
++@unlink($staged);
++@unlink($work . '/err.txt');
++@rmdir($work . '/guarded');
++@rmdir($work);
++
++echo "\n=== Summary ===\nPassed: $passed\nFailed: $failed\n";
++exit($failed > 0 ? 1 : 0);

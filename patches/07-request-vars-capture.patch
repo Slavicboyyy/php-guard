@@ -1,0 +1,382 @@
+diff --git a/README.md b/README.md
+index 3dc63cc..aedd357 100644
+--- a/README.md
++++ b/README.md
+@@ -19,6 +19,7 @@ It supports PHP 7.0 through 8.7 (including the current git master).
+ - Per-request log line cap (`guard.max_log_lines_per_request`, default 1000) with a single `TRUNCATED` line.
+ - Log file size cap (`guard.max_log_size`, default 100 MiB); skips writes with a warning until rotated.
+ - **Argument length cap** (`guard.max_arg_length`, default 64 KiB) — bounds the string used for regex matching and logging; in blocking modes an oversize capture is blocked with the synthetic rule `(oversize_args)` (fail-closed), and logged captures are truncated with an explicit ` ...[guard:TRUNCATED]` marker.
++- **`guard.log_request_vars=1`**: BLOCK lines capture `$_GET`/`$_POST`/`$_COOKIE` (the exploit payload usually lives there) with secret-looking keys redacted to `***` and the field bounded by `guard.max_arg_length`. Paid only when a block fires.
+ - CLI context in logs: `[cli:user=…,script=…,parent=…]` for `cli`/`phpdbg` SAPIs (with `guard.backtrace=1` or `guard.backtrace_log=1`).
+ - **`guard.backtrace_log=1`**: frame list on every logged line, not only BLOCK — the hunting mode for the default `mode=log` deployment, where the include chain that led to a webshell call matters most. Timestamps are ISO-8601 UTC with millisecond precision for unambiguous correlation with access logs/journald.
+ - `guard_reload()` gated behind `guard.allow_runtime_reload` (default `0`).
+diff --git a/docs/php-guard-documentation-en.md b/docs/php-guard-documentation-en.md
+index a052857..04d5e6a 100644
+--- a/docs/php-guard-documentation-en.md
++++ b/docs/php-guard-documentation-en.md
+@@ -176,6 +176,7 @@ guard.max_log_size=104857600
+ guard.max_arg_length=65536
+ guard.include_hook=0
+ guard.error_log_hook=0
++guard.log_request_vars=0
+ ```
+ 
+ All settings are `PHP_INI_SYSTEM` (including `guard.mode`). Directory-specific overrides are handled by policy files, not `.user.ini`.
+@@ -197,6 +198,7 @@ Default values:
+ - `guard.max_arg_length` → `65536` (64 KiB)
+ - `guard.include_hook` → `0` (off; `1` enables log-only include/require visibility)
+ - `guard.error_log_hook` → `0` (off; `1` enables log-only error_log() visibility)
++- `guard.log_request_vars` → `0` (off; `1` captures `$_GET`/`$_POST`/`$_COOKIE` on BLOCK lines)
+ 
+ `guard.empty_rules_action` controls what happens in `block_pattern` mode when no usable rules are loaded:
+ 
+@@ -353,10 +355,21 @@ The whole stringified argument string (raw and normalized) is bounded by `guard.
+ ## Log Format
+ 
+ ```
+-[2026-12-24 15:00:00] | 12345 | 12345-1703250000123456 | 192.168.1.100 | example.com | /index.php | GET | Mozilla/5.0 | exec | ls \| grep foo | /var/www/app.php:42 | BLOCK\t(.*) (;|\||&&|\$\(|`)(.*)\t@index.php:12 >> handle@/var/www/app.php:38 >> exec@/var/www/app.php:42
++[2026-12-24T15:00:00.123Z] | 12345 | 12345-1703250000123456 | 192.168.1.100 | example.com | /index.php | GET | Mozilla/5.0 | exec | ls \| grep foo | /var/www/app.php:42 | BLOCK\t(.*) (;|\||&&|\$\(|`)(.*)\t@index.php:12 >> handle@/var/www/app.php:38 >> exec@/var/www/app.php:42\tGET[cmd=shell_exec] POST[password=***]
+ ```
+ 
+-12 pipe-separated fields; the last field contains three tab-separated values: `action`, `rule`, `backtrace`.
++12 pipe-separated fields; the last field contains tab-separated values: `action`, `rule`, `backtrace`, and (only on BLOCK lines with `guard.log_request_vars=1`) the request-variable capture.
++
++Timestamps are ISO-8601 UTC with millisecond precision (`2026-12-24T15:00:00.123Z`), so guard lines correlate unambiguously with access logs, journald and the notifier, and bursts inside one second remain orderable.
++
++### Request-variable capture (BLOCK lines)
++
++With `guard.log_request_vars=1`, BLOCK lines carry a final field with a bounded rendering of the request superglobals — the place the exploit payload usually lives (`?cmd=`, the POST body of a webshell request):
++
++- Format: `GET[k=v, ...] POST[...] COOKIE[...]`; up to 16 pairs per group.
++- The whole field is bounded by `guard.max_arg_length` and carries the ` ...[guard:TRUNCATED]` marker when cut.
++- Secret-looking keys (`password`, `passwd`, `pwd`, `pass`, `secret`, `token`, `apikey`/`api_key`, `auth`, `authorization`, `credential`, `private`, plus keys too long to inspect) have their values redacted to `***` before the value ever reaches the log.
++- Values are escaped like every other field; non-scalar values render as `<value>`.
+ 
+ Special characters in arguments and rules are escaped before logging (`\n`, `\r`, `\t`, `\\`, `|`, `\0`, `<`, `>`, `?`).
+ 
+diff --git a/guard.c b/guard.c
+index f16a01f..9c14bd6 100644
+--- a/guard.c
++++ b/guard.c
+@@ -252,6 +252,7 @@ ZEND_BEGIN_MODULE_GLOBALS(guard)
+     zend_long    max_arg_length;
+     zend_bool    include_hook;    /* log-only visibility for include/require */
+     zend_bool    error_log_hook; /* log-only visibility for error_log()     */
++    zend_bool    log_request_vars; /* GET/POST/COOKIE on BLOCK lines        */
+     zend_long    log_lines_this_request;
+     zend_bool    log_limit_reached;
+     zend_string *request_id;
+@@ -286,8 +287,9 @@ PHP_GINIT_FUNCTION(guard)
+     guard_globals->max_log_lines_per_request = 1000;
+     guard_globals->max_log_size = 104857600;   /* 100 MB */
+     guard_globals->max_arg_length = 65536;     /* 64 KB */
+-    guard_globals->include_hook   = 0;
++    guard_globals->include_hook     = 0;
+     guard_globals->error_log_hook = 0;
++    guard_globals->log_request_vars = 0;
+     guard_globals->log_lines_this_request = 0;
+     guard_globals->log_limit_reached = 0;
+     guard_globals->request_id     = NULL;
+@@ -364,6 +366,14 @@ PHP_INI_BEGIN()
+     STD_PHP_INI_ENTRY("guard.error_log_hook", "0",
+                       PHP_INI_SYSTEM, OnUpdateBool,
+                       error_log_hook, zend_guard_globals, guard_globals)
++    /* Capture $_GET/$_POST/$_COOKIE on BLOCK lines (the exploit payload
++     * usually lives there: ?cmd=..., POST body of a webshell request).
++     * Secret-looking keys are redacted to "***"; the whole field is
++     * bounded by guard.max_arg_length.  BLOCK lines only: the cost is
++     * paid exactly when the forensic content matters. */
++    STD_PHP_INI_ENTRY("guard.log_request_vars", "0",
++                      PHP_INI_SYSTEM, OnUpdateBool,
++                      log_request_vars, zend_guard_globals, guard_globals)
+ PHP_INI_END()
+ 
+ static int guard_random_bytes(void *buf, size_t len)
+@@ -2155,6 +2165,133 @@ static void ensure_server_loaded(void)
+     zend_string_release(k);
+ }
+ 
++/* --------------------------------------------------------------------- */
++/* Request-variable capture for BLOCK lines (guard.log_request_vars)      */
++/* --------------------------------------------------------------------- */
++
++static void guard_ensure_request_vars(void)
++{
++    static const char *names[] = { "_GET", "_POST", "_COOKIE" };
++    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
++        zend_string *k = zend_string_init(names[i], strlen(names[i]), 0);
++        zend_is_auto_global(k);
++        zend_string_release(k);
++    }
++}
++
++/* Fail-safe key test: a key longer than the buffer (or containing a
++ * secret-looking word after lowercasing) is treated as secret. */
++static zend_bool guard_key_is_secret(const char *key, size_t len)
++{
++    static const char *words[] = {
++        "password", "passwd", "pwd", "pass", "secret", "token",
++        "apikey", "api_key", "auth", "authorization", "credential",
++        "private", NULL
++    };
++    char lc[256];
++
++    if (len == 0 || len >= sizeof(lc)) {
++        return 1;                      /* too long to inspect: redact */
++    }
++    for (size_t i = 0; i < len; i++) {
++        lc[i] = (char)tolower((unsigned char)key[i]);
++    }
++    lc[len] = '\0';
++    for (int i = 0; words[i]; i++) {
++        if (strstr(lc, words[i]) != NULL) {
++            return 1;
++        }
++    }
++    return 0;
++}
++
++static void guard_append_request_vars(smart_str *out)
++{
++    static const struct { const char *label; int track; } tracks[] = {
++        { "GET",    TRACK_VARS_GET },
++        { "POST",   TRACK_VARS_POST },
++        { "COOKIE", TRACK_VARS_COOKIE },
++    };
++    zend_bool any = 0;
++
++    guard_ensure_request_vars();
++
++    for (size_t t = 0; t < sizeof(tracks) / sizeof(tracks[0]); t++) {
++        /* Two sources, one pick: the global symbol table entry (what
++         * userland code actually sees — always current, including CLI
++         * tests and any script that rebuilt a superglobal), falling
++         * back to PG(http_globals) (where the SAPI parses request data
++         * into).  On web SAPIs both point at the same array. */
++        char symname[8];
++        snprintf(symname, sizeof(symname), "_%s", tracks[t].label);
++        zval *g = zend_hash_str_find(&EG(symbol_table), symname,
++                                     strlen(symname));
++        if (!g || Z_TYPE_P(g) != IS_ARRAY ||
++            zend_hash_num_elements(Z_ARRVAL_P(g)) == 0) {
++            g = &PG(http_globals)[tracks[t].track];
++        }
++        if (!g || Z_TYPE_P(g) != IS_ARRAY ||
++            zend_hash_num_elements(Z_ARRVAL_P(g)) == 0) {
++            continue;
++        }
++        if (any) {
++            smart_str_appendc(out, ' ');
++        }
++        any = 1;
++        smart_str_appendl(out, tracks[t].label, strlen(tracks[t].label));
++        smart_str_appendc(out, '[');
++
++        zend_string *k;
++        zval *v;
++        int n = 0;
++        ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(g), k, v) {
++            if (n > 0) {
++                smart_str_appendl(out, ", ", 2);
++            }
++            if (n >= 16) {
++                smart_str_appendl(out, "...", 3);
++                break;
++            }
++            ZVAL_DEREF(v);
++            if (k && guard_key_is_secret(ZSTR_VAL(k), ZSTR_LEN(k))) {
++                smart_str_append(out, k);
++                smart_str_appendl(out, "=***", 4);
++            } else {
++                if (k) {
++                    smart_str_append(out, k);
++                    smart_str_appendc(out, '=');
++                }
++                switch (Z_TYPE_P(v)) {
++                    case IS_STRING:
++                        smart_str_append(out, Z_STR_P(v));
++                        break;
++                    case IS_LONG:
++                        smart_str_append_long(out, Z_LVAL_P(v));
++                        break;
++                    case IS_DOUBLE:
++                        guard_append_double(out, Z_DVAL_P(v),
++                                            (int) PG(serialize_precision), 1);
++                        break;
++                    case IS_TRUE:
++                        smart_str_appendl(out, "true", 4);
++                        break;
++                    case IS_FALSE:
++                        smart_str_appendl(out, "false", 5);
++                        break;
++                    case IS_NULL:
++                        smart_str_appendl(out, "null", 4);
++                        break;
++                    default:
++                        smart_str_appendl(out, "<value>", 7);
++                        break;
++                }
++            }
++            n++;
++        } ZEND_HASH_FOREACH_END();
++        smart_str_appendc(out, ']');
++    }
++}
++
+ static FILE *guard_open_log(const char *path)
+ {
+     if (!path || !*path || path[0] != '/') {
+@@ -2485,13 +2622,43 @@ static void guard_write_log(
+     const char *reqid = (reqid_z && ZSTR_VAL(reqid_z)) ? ZSTR_VAL(reqid_z) : "-";
+ 
+     pid_t pid = getpid();
++
++    /* Request-variable capture: BLOCK lines only.  Bounded by
++     * guard.max_arg_length with an explicit truncation marker;
++     * secret-looking keys are redacted before escaping. */
++    zend_string *vars_field = NULL;
++    if (GUARD_G(log_request_vars) && action_str &&
++        strcmp(action_str, "BLOCK") == 0) {
++        smart_str v = {0};
++        guard_append_request_vars(&v);
++        smart_str_0(&v);
++        if (v.s && ZSTR_LEN(v.s) > 0) {
++            const char *raw = ZSTR_VAL(v.s);
++            size_t rawlen = ZSTR_LEN(v.s);
++            char *capped = NULL;
++            if (guard_args_oversize(rawlen)) {
++                capped = guard_cap_args(raw, rawlen);
++                if (capped) {
++                    raw = capped;
++                }
++            }
++            vars_field = guard_escape(raw, strlen(raw));
++            if (capped) {
++                free(capped);
++            }
++        }
++        if (v.s) {
++            zend_string_release(v.s);
++        }
++    }
++
+     FILE *fp = guard_open_log(path);
+     if (fp) {
+         GUARD_LOG_LOCK();
+         flock(fileno(fp), LOCK_EX);
+ 
+         fprintf(fp,
+-            "[%s] | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s:%u | %s\t%s\t%s\n",
++            "[%s] | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s:%u | %s\t%s\t%s\t%s\n",
+             tb,
+             (int)pid,
+             reqid,
+@@ -2506,7 +2673,8 @@ static void guard_write_log(
+             line,
+             (action_str && *action_str) ? action_str : "-",
+             ZSTR_VAL(rule_esc),
+-            (bt.s && ZSTR_VAL(bt.s)) ? ZSTR_VAL(bt.s) : ""
++            (bt.s && ZSTR_VAL(bt.s)) ? ZSTR_VAL(bt.s) : "",
++            vars_field ? ZSTR_VAL(vars_field) : ""
+         );
+ 
+         flock(fileno(fp), LOCK_UN);
+@@ -2519,6 +2687,9 @@ static void guard_write_log(
+     if (bt.s) {
+         zend_string_release(bt.s);
+     }
++    if (vars_field) {
++        zend_string_release(vars_field);
++    }
+     if (reqid_z) {
+         zend_string_release(reqid_z);
+     }
+diff --git a/tests/test_request_vars.php b/tests/test_request_vars.php
+new file mode 100644
+index 0000000..723aefe
+--- /dev/null
++++ b/tests/test_request_vars.php
+@@ -0,0 +1,83 @@
++<?php
++// tests/test_request_vars.php
++//
++// guard.log_request_vars=1 captures $_GET/$_POST/$_COOKIE on BLOCK lines
++// (the exploit payload usually lives there), redacts secret-looking keys,
++// and leaves non-BLOCK lines untouched.
++//
++// Requires:
++//   -d guard.mode=block_pattern
++//   -d guard.log_request_vars=1
++//   -d guard.allow_runtime_reload=1
++//   -d guard.log_file=<temp>
++//   -d guard.policy_owner=<uid of the test user> (same for group)
++
++$rules_path     = ini_get('guard.rules_file');
++$whitelist_path = ini_get('guard.whitelist_file');
++$log_path       = ini_get('guard.log_file');
++
++if ($rules_path === '' || $rules_path === false) {
++    fwrite(STDERR, "test: guard.rules_file not set\n");
++    exit(2);
++}
++
++file_put_contents($rules_path, "exec\t.*\n");
++file_put_contents($whitelist_path, "");
++
++guard_reload();
++
++$passed = 0; $failed = 0;
++function check(string $desc, bool $ok) {
++    global $passed, $failed;
++    if ($ok) { echo "PASS: $desc\n"; $passed++; }
++    else     { echo "FAIL: $desc\n"; $failed++; }
++}
++
++/* Populate the request superglobals directly (CLI: the arrays are
++ * materialised by the auto-global machinery once guard forces it). */
++$_GET['cmd']  = 'shell_exec';
++$_GET['file'] = '/etc/passwd';
++$_POST['password']  = 'hunter2';
++$_POST['auth_token'] = 'abcdef123';
++$_COOKIE['session'] = 'sess-xyz';
++
++$thrown = false;
++try { exec("payload probe"); } catch (Throwable $e) { $thrown = true; }
++check('exec() is blocked, producing a BLOCK line', $thrown);
++
++$log = @file_get_contents($log_path);
++$line = '';
++foreach (explode("\n", (string)$log) as $l) {
++    if (strpos($l, '| exec |') !== false &&
++        strpos($l, "| BLOCK\t") !== false) {
++        $line = $l;
++    }
++}
++check('BLOCK line captures GET vars (cmd=, file=)',
++      strpos($line, 'GET[cmd=shell_exec, file=/etc/passwd]') !== false);
++check('secret POST keys are redacted',
++      strpos($line, 'password=***') !== false &&
++      strpos($line, 'auth_token=***') !== false);
++check('secret values do not reach the log',
++      strpos($line, 'hunter2') === false &&
++      strpos($line, 'abcdef123') === false);
++check('COOKIE captured',
++      strpos($line, 'COOKIE[session=sess-xyz]') !== false);
++
++/* LOG-mode / ALLOW lines must not carry the vars field: flip to a
++ * non-blocked call under the same INI. */
++/* system() has no rule here, so it is allowed and logged as LOG. */
++try { system("echo allowed-probe"); } catch (Throwable $e) { }
++$log2 = @file_get_contents($log_path);
++$line2 = '';
++foreach (explode("\n", (string)$log2) as $l) {
++    if (strpos($l, '| system |') !== false &&
++        strpos($l, "| LOG\t") !== false) {
++        $line2 = $l;
++    }
++}
++check('non-BLOCK lines do not carry request vars',
++      strpos($line2, 'GET[') === false);
++
++echo "\n=== Summary ===\nPassed: $passed\nFailed: $failed\n";
++exit($failed > 0 ? 1 : 0);

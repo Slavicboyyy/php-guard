@@ -75,15 +75,6 @@ validate_webhook_url("WECOM_URL_BLOCK", WECOM_URL_BLOCK)
 validate_webhook_url("WECOM_URL_ALLOW", WECOM_URL_ALLOW)
 validate_webhook_url("WECOM_URL_LOG", WECOM_URL_LOG)
 
-def safe_uri(uri: str) -> str:
-    if not EXFIL_GUARD:
-        return uri
-    p = urlsplit(uri)
-    path = p.path or "/"
-    if not INCLUDE_URI_QUERY or not p.query:
-        return path
-    return path + "?" + redact_secrets(p.query)
-
 if not WECOM_URL_BLOCK:
     print("FATAL: WECOM_URL_BLOCK not set", file=sys.stderr); sys.exit(2)
 
@@ -92,6 +83,7 @@ class Event:
     ts: str; pid: str; rid: str; ip: str; host: str; uri: str
     method: str; ua: str; func: str; args: str; file: str; line: str
     action: str; rule: str = ""; backtrace: str = ""
+    referer: str = ""; request_vars: str = ""   # trailing tab fields (optional)
 
 def parse_line(line: str):
     line = line.rstrip("\r\n")
@@ -110,8 +102,14 @@ def parse_line(line: str):
         action = ar[0] if len(ar) > 0 else ""
         rule   = ar[1] if len(ar) > 1 else ""
         bt     = ar[2] if len(ar) > 2 else ""
+        # Trailing tab fields added by later guard versions: the
+        # request-variable capture (BLOCK lines), then the referer.
+        # Older log lines (3 fields) parse unchanged.
+        rvars   = ar[3] if len(ar) > 3 and ar[3] else ""
+        referer = ar[4] if len(ar) > 4 and ar[4] else ""
         return Event(ts, pid, rid, ip, host, uri, meth, ua,
-                     func, args, f, ln, action, rule, bt)
+                     func, args, f, ln, action, rule, bt,
+                     referer, rvars)
     except Exception:
         return None
 

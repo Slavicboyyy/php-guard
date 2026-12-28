@@ -1,0 +1,222 @@
+diff --git a/README.md b/README.md
+index 1d2cf20..6743bcf 100644
+--- a/README.md
++++ b/README.md
+@@ -11,6 +11,7 @@ It supports PHP 7.0 through 8.7 (including the current git master).
+ - **Log-only visibility hooks** (off by default): `guard.include_hook=1` records `include`/`require` of attacker-controlled paths (stream wrappers such as `php://filter`, `/tmp` staging) in the guard log — the log line shows *which* attacker path got executed; `guard.error_log_hook=1` records `error_log()` calls. Both never block, so they cannot take down a busy application.
+ - Operating modes: `log`, `block_all` (unconditionally blocks before any regex — the only bypass-resistant mode), `block_pattern`, plus explicit `none`/`disabled`.
+ - Secure directory policy system (`guard.policy_dir`) for per-path overrides (longest prefix match; loaded at MINIT with ownership checks and `O_NOFOLLOW`).
++- **Per-rule `action=log`**: mark individual rules as log-only for a staged rollout from `log` to `block_pattern` — a matching `action=log` rule records its rule text and allows the call, but never shadows a blocking rule (blocking always wins, regardless of rule order).
+ - **Extended rule / whitelist syntax**: optional `field=pattern` conditions after the function and argument pattern. Supported fields: `file`, `backtrace_file`, `header`, `header.<Name>`, `user_agent`. Glob wildcards (`*`) and quoted values supported. Conditions are ANDed. Fully backward compatible with classic two-token rules.
+ - **Shell-normalized matching**: for the process-execution functions (`exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`) rules are also evaluated against a shell-normalized copy of the arguments — quotes stripped, `\x`/octal and `$'…'` ANSI-C escapes decoded, `${IFS}`/`$IFS` expanded, unquoted newlines/tabs folded — so `c'a't` and `cat${IFS}` obfuscations still hit plain rules.
+ - **Bounded array rendering**: array arguments render as `[elem1 elem2 …]` (up to 8 elements) instead of opaque `<array>`, making `proc_open('/bin/sh','-c',$cmd)` and `pcntl_exec` argv visible to rules. String keys render as `key=value`, so env maps like `proc_open(..., ['LD_PRELOAD' => $path])` are visible to rules too.
+diff --git a/docs/php-guard-documentation-en.md b/docs/php-guard-documentation-en.md
+index 1d45d77..55e86ed 100644
+--- a/docs/php-guard-documentation-en.md
++++ b/docs/php-guard-documentation-en.md
+@@ -267,12 +267,13 @@ Optional `field=pattern` conditions may appear after the first two tokens. All c
+ Grammar:
+ 
+ ```
+-function  args_pattern  [field=pattern ...]
++function  args_pattern  [field=pattern ...] [action=log|block]
+ ```
+ 
+ - First token: function name or `*` (glob).
+ - Second token: argument pattern (POSIX ERE), or `*` to skip the argument check.
+-- Remaining tokens: optional conditions.
++- Remaining tokens: optional conditions and at most one `action=` token.
++- `action=log` marks the rule as log-only: a match records the rule text in the guard log and **allows** the call — the staged-rollout path from `log` to `block_pattern` (promote one rule at a time). `action=block` is the default. A matching `action=log` rule never shadows a blocking rule: when any blocking rule matches the same call, the call is blocked regardless of rule order in the file (fail-safe). A malformed action value rejects the whole line.
+ - A value of exactly `*` is a no-op (the condition is ignored).
+ - A field that is not written is not checked.
+ - `*` inside a value is a glob wildcard (matches any sequence, including `/`).
+diff --git a/guard.c b/guard.c
+index 675a24d..62c9df5 100644
+--- a/guard.c
++++ b/guard.c
+@@ -183,6 +183,10 @@ typedef struct {
+     regex_t regex;
+     int    regex_ok;
+     int    is_wildcard;
++    int    action_log;      /* matched rule records its rule text in the
++                             * log but does NOT block; a matching blocking
++                             * rule still wins regardless of order
++                             * (fail-safe).  Set by "action=log". */
+     guard_condition *conditions;
+     int    condition_count;
+     int    condition_cap;
+@@ -1713,7 +1717,8 @@ static void guard_load_file(const char *path,
+                     (klen > 7   && memcmp(t1, "header.", 7) == 0) ||
+                     (klen == 10 && memcmp(t1, "user_agent", 10) == 0) ||
+                     (klen == 4  && memcmp(t1, "file", 4) == 0) ||
+-                    (klen == 14 && memcmp(t1, "backtrace_file", 14) == 0)) {
++                    (klen == 14 && memcmp(t1, "backtrace_file", 14) == 0) ||
++                    (klen == 6  && memcmp(t1, "action", 6) == 0)) {
+                     looks_like_field = 1;
+                 }
+                 if (looks_like_field) {
+@@ -1805,6 +1810,25 @@ static void guard_load_file(const char *path,
+                 cond_fail = 1;
+                 break;
+             }
++            /* Per-rule action: "action=log" downgrades a matching rule to
++             * log-only (staged rollout from log to block_pattern without
++             * gambling the whole ruleset).  "action=block" is the default.
++             * Anything else rejects the line. */
++            if (strncmp(tokens[i], "action=", 7) == 0) {
++                const char *aval = tokens[i] + 7;
++                if (strcmp(aval, "log") == 0) {
++                    r->action_log = 1;
++                } else if (strcmp(aval, "block") == 0) {
++                    r->action_log = 0;
++                } else {
++                    php_error_docref(NULL, E_WARNING,
++                        "guard: unknown action '%s' on line %d of %s "
++                        "(supported: log, block); rule ignored",
++                        aval, lineno, path);
++                    cond_fail = 1;
++                }
++                continue;
++            }
+             if (guard_parse_condition(tokens[i], r, lineno, path) != 0) {
+                 cond_fail = 1;
+                 break;
+@@ -2030,6 +2054,8 @@ static int guard_check_block(const char *func_name, const char *args_str,
+     }
+ 
+     int blocked = 0;
++    char *log_rule = NULL;   /* first matched action=log rule text */
++
+     if (by_func_hash_valid) {
+         rule_indices *ri = zend_hash_str_find_ptr(&by_func_hash,
+                                                   func_name, strlen(func_name));
+@@ -2039,6 +2065,14 @@ static int guard_check_block(const char *func_name, const char *args_str,
+                 if (idx < 0 || idx >= rules_count) continue;
+                 guard_rule *r = &rules[idx];
+                 if (guard_rule_matches(r, args_str, ctx)) {
++                    if (r->action_log) {
++                        if (!log_rule) {
++                            log_rule = strdup(r->pattern ?
++                                              r->pattern : "");
++                        }
++                        continue;   /* fail-safe: keep scanning; a matching
++                                     * blocking rule still blocks below. */
++                    }
+                     guard_rule_set(matched_rule, r->pattern);
+                     blocked = 1;
+                     break;
+@@ -2052,12 +2086,29 @@ static int guard_check_block(const char *func_name, const char *args_str,
+                  continue;
+              }
+             if (guard_rule_matches(&rules[i], args_str, ctx)) {
++                if (rules[i].action_log) {
++                    if (!log_rule) {
++                        log_rule = strdup(rules[i].pattern ?
++                                          rules[i].pattern : "");
++                    }
++                    continue;       /* same fail-safe ordering */
++                }
+                 guard_rule_set(matched_rule, rules[i].pattern);
+                 blocked = 1;
+                 break;
+             }
+         }
+     }
++
++    /* action=log downgrades only when nothing blocking matched: a
++     * blocking rule wins regardless of file order.  The matched log
++     * rule's text is reported so the operator sees the staged decision. */
++    if (!blocked && log_rule) {
++        guard_rule_set(matched_rule, log_rule);
++    }
++    if (log_rule) {
++        free(log_rule);
++    }
+     GUARD_UNLOCK();
+     return blocked;
+ }
+diff --git a/packaging/rules.conf b/packaging/rules.conf
+index f14d609..fc327ec 100644
+--- a/packaging/rules.conf
++++ b/packaging/rules.conf
+@@ -46,6 +46,11 @@ mb_send_mail    .*,[[:space:]]-[A-Za-z]
+ # [LD_PRELOAD=...], and putenv() strings.
+ *           (^|[[:space:]\[])(LD_PRELOAD|LD_LIBRARY_PATH|PATH|IFS|BASH_ENV|ENV)=
+ 
++# Staged rollout example: promote rules one at a time from log to
++# blocking.  action=log records the match and allows the call; any
++# blocking rule matching the same call still blocks (order-independent).
++# exec        ^/usr/bin/convert.*    action=log
++
+ # Shell functions
+ *           (^|[[:space:];&|])(cat|head|tail|more|less|base64|xxd|od|strings|find|awk|sed)([[:space:];&|]|$)
+ *           (^|[[:space:];&|])/(bin|usr/bin|usr/local/bin)/(sh|bash|dash|zsh)([[:space:];&|]|$)
+diff --git a/tests/test_rule_action_log.php b/tests/test_rule_action_log.php
+new file mode 100644
+index 0000000..c561e0e
+--- /dev/null
++++ b/tests/test_rule_action_log.php
+@@ -0,0 +1,63 @@
++<?php
++// tests/test_rule_action_log.php
++//
++// Per-rule "action=log": a matching rule with action=log records its rule
++// text and allows the call (staged rollout from log to block_pattern),
++// but never shadows a blocking rule: if any blocking rule matches the same
++// call, the call is blocked regardless of rule order (fail-safe).
++//
++// Requires:
++//   -d guard.mode=block_pattern
++//   -d guard.allow_runtime_reload=1
++//   -d guard.log_file=<temp>
++//   -d guard.policy_owner=<uid of the test user> (same for group)
++
++$rules_path     = ini_get('guard.rules_file');
++$whitelist_path = ini_get('guard.whitelist_file');
++$log_path       = ini_get('guard.log_file');
++
++if ($rules_path === '' || $rules_path === false) {
++    fwrite(STDERR, "test: guard.rules_file not set\n");
++    exit(2);
++}
++
++file_put_contents($rules_path,
++    "exec\t^convert\t\taction=log\n" .
++    "exec\t^rm\n" .
++    "system\t.*\taction=log\n");
++file_put_contents($whitelist_path, "");
++
++guard_reload();
++
++$passed = 0; $failed = 0;
++function check(string $desc, bool $ok) {
++    global $passed, $failed;
++    if ($ok) { echo "PASS: $desc\n"; $passed++; }
++    else     { echo "FAIL: $desc\n"; $failed++; }
++}
++
++/* 1. action=log rule matches: allowed, and the log names the rule. */
++$thrown = false;
++try { exec("convert --img 1.png"); } catch (Throwable $e) { $thrown = true; }
++check('exec() matching an action=log rule is allowed', !$thrown);
++$log = file_get_contents($log_path);
++check('allowed call logs the action=log rule text',
++      strpos($log, "| LOG\t^convert") !== false);
++
++/* 2. A blocking rule matching the same call still blocks (order-safe). */
++$thrown = false;
++try { exec("rm -rf --no-preserve-root /"); } catch (Throwable $e) { $thrown = true; }
++check('blocking rule still blocks (action=log never shadows it)', $thrown);
++
++/* 3. action=log on a broad rule does not open a bypass: a second
++ *    blocking rule for the same function still applies (already shown by
++ *    case 2); conversely calls that only hit action=log pass through. */
++$thrown = false;
++try { system("echo totally-benign"); } catch (Throwable $e) { $thrown = true; }
++check('system() with only an action=log rule matching is allowed', !$thrown);
++$log2 = file_get_contents($log_path);
++check('call is logged with the action=log rule text',
++      strpos($log2, "| LOG\t.*") !== false);
++
++echo "\n=== Summary ===\nPassed: $passed\nFailed: $failed\n";
++exit($failed > 0 ? 1 : 0);
