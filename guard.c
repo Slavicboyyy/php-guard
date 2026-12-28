@@ -1174,6 +1174,15 @@ static int guard_parse_condition(const char *tok, guard_rule *r,
                 (ch == '_') ? '-' : (char)tolower((unsigned char)ch);
         }
         name_lc[klen - 7] = '\0';
+        /* Real $_SERVER keys never contain glob metacharacters. */
+        if (strpbrk(name_lc, "*?[]") != NULL) {
+            php_error_docref(NULL, E_WARNING,
+                "guard: header name '%s' on line %d of %s contains glob "
+                "metacharacters; condition can never match",
+                name_lc, lineno, path);
+            free(name_lc);
+            return -1;
+        }
     } else if (klen == 10 && memcmp(tok, "user_agent", 10) == 0) {
         kind = GUARD_FIELD_USER_AGENT;
     } else if (klen == 4 && memcmp(tok, "file", 4) == 0) {
@@ -1596,6 +1605,33 @@ static void guard_load_file(const char *path,
 
         /* Build the argument pattern: tokens[1] plus legacy continuations
          * joined with single spaces. */
+        /* Reject the common typo of writing a condition as the second
+         * token (forgetting the args pattern). A known-field LHS must
+         * never be compiled as an args regex. */
+        if (nt >= 2) {
+            const char *t1 = tokens[1];
+            const char *eq = strchr(t1, '=');
+            if (eq && eq != t1) {
+                size_t klen = (size_t)(eq - t1);
+                int looks_like_field = 0;
+                if ((klen == 6  && memcmp(t1, "header", 6) == 0) ||
+                    (klen > 7   && memcmp(t1, "header.", 7) == 0) ||
+                    (klen == 10 && memcmp(t1, "user_agent", 10) == 0) ||
+                    (klen == 4  && memcmp(t1, "file", 4) == 0) ||
+                    (klen == 14 && memcmp(t1, "backtrace_file", 14) == 0)) {
+                    looks_like_field = 1;
+                }
+                if (looks_like_field) {
+                    php_error_docref(NULL, E_WARNING,
+                        "guard: line %d of %s looks like a condition "
+                        "('%s') used as the args pattern; did you mean "
+                        "'%s * %s'? rule ignored",
+                        lineno, path, t1, tokens[0], t1);
+                    guard_free_tokens(tokens, nt);
+                    continue;
+                }
+            }
+        }
         size_t plen = (nt >= 2) ? strlen(tokens[1]) : 0;
         char *patbuf = malloc(plen + 1);
         if (!patbuf) {
@@ -1643,6 +1679,25 @@ static void guard_load_file(const char *path,
             guard_rule_clear(r);
             guard_free_tokens(tokens, nt);
             continue;
+        }
+
+        /* Warn on whitelist entries keyed on client-controlled fields.
+         * Headers and User-Agent are attacker-supplied; a whitelist match
+         * on them is a full bypass by construction. */
+        if (arr == &whitelist) {
+            for (int j = 0; j < r->condition_count; j++) {
+                guard_field_kind k = r->conditions[j].kind;
+                if (k == GUARD_FIELD_HEADER_ANY ||
+                    k == GUARD_FIELD_HEADER_NAMED ||
+                    k == GUARD_FIELD_USER_AGENT) {
+                    php_error_docref(NULL, E_WARNING,
+                        "guard: whitelist entry on line %d of %s uses "
+                        "client-controlled header/user_agent condition; "
+                        "any request can spoof it",
+                        lineno, path);
+                    break;
+                }
+            }
         }
 
         int cond_fail = 0;
@@ -1697,7 +1752,14 @@ static void guard_build_hash(void)
         }
     }
 
-    zend_hash_init(&by_func_hash, rules_count * 2, NULL, NULL, 0);
+    static void guard_rule_indices_dtor(zval *el) {
+        rule_indices *ri = Z_PTR_P(el);
+        if (ri) {
+            free(ri->indices);
+            free(ri);
+        }
+    }
+    zend_hash_init(&by_func_hash, rules_count * 2, NULL, guard_rule_indices_dtor, 0);
     for (int i = 0; i < rules_count; i++) {
         const char *fn = rules[i].function_name;
         size_t fnlen = strlen(fn);
@@ -2172,6 +2234,44 @@ static void guard_append_shell_normalized(smart_str *out,
     }
 }
 
+/* Bounded rendering of array arguments so proc_open(['/bin/sh','-c',$cmd])
+ * and pcntl_exec argv become visible to rules. Depth and element caps
+ * prevent reintroducing unbounded capture. */
+static void guard_append_array_summary(smart_str *out, HashTable *ht, int depth)
+{
+    if (depth > 1 || zend_hash_num_elements(ht) == 0) {
+        smart_str_appendl(out, "<array>", 7);
+        return;
+    }
+    smart_str_appendc(out, '[');
+    int n = 0;
+    zval *el;
+    ZEND_HASH_FOREACH_VAL(ht, el) {
+        if (n > 0) smart_str_appendl(out, " ", 1);
+        if (n >= 8) {
+            smart_str_appendl(out, "...", 3);
+            break;
+        }
+        ZVAL_DEREF(el);
+        switch (Z_TYPE_P(el)) {
+            case IS_STRING:
+                smart_str_append(out, Z_STR_P(el));
+                break;
+            case IS_LONG:
+                smart_str_append_long(out, Z_LVAL_P(el));
+                break;
+            case IS_ARRAY:
+                guard_append_array_summary(out, Z_ARRVAL_P(el), depth + 1);
+                break;
+            default:
+                smart_str_appendl(out, "<value>", 7);
+                break;
+        }
+        n++;
+    } ZEND_HASH_FOREACH_END();
+    smart_str_appendc(out, ']');
+}
+
 static void guard_hook_generic(
     INTERNAL_FUNCTION_PARAMETERS,
     const char *func_name,
@@ -2216,7 +2316,7 @@ static void guard_hook_generic(
                 smart_str_appendl(&args, "null", 4);
                 break;
             case IS_ARRAY:
-                smart_str_appendl(&args, "<array>", 7);
+                guard_append_array_summary(&args, Z_ARRVAL_P(arg), 0);
                 break;
             case IS_OBJECT:
                 smart_str_appendl(&args, "<object>", 8);
@@ -2517,6 +2617,13 @@ static void guard_check_uncovered_sinks(void)
             "guard: mailparse extension is loaded; review its use of "
             "mail()/sendmail and the LD_PRELOAD surface.");
     }
+
+    /* mail() compiles to /usr/sbin/sendmail. The 5th parameter is a classic
+     * argument-injection vector. Not currently hooked. */
+    php_error_docref(NULL, E_WARNING,
+        "guard: mail() is not hooked; its 5th parameter (additional_parameters) "
+        "is a known sendmail argument-injection vector. Consider blocking "
+        "or carefully validating calls to mail().");
 
     if (GUARD_G(mode) != GUARD_MODE_BLOCK_PATTERN) {
         return;

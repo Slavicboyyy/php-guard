@@ -132,24 +132,32 @@ def truncate(s: str, n: int) -> str:
         return s
     return s.encode("utf-8")[:n].decode("utf-8", errors="ignore") + "\n…(truncated)"
 
+_MD_SPECIALS = str.maketrans({
+    "`": "'", "*": "\\*", "_": "\\_", "[": "\\[",
+    "]": "\\]", "(": "\\(", ")": "\\)",
+})
+
+def md_escape(s: str) -> str:
+    return s.translate(_MD_SPECIALS) if s else ""
+
 def format_batch(events):
     lines = [f"**phpguard** — {sum(c for _, c in events)} events"]
     for e, cnt in events:
         icon = {"BLOCK": "🛑", "ALLOW": "✅", "LOG": "📝"}.get(e.action, "•")
         lines.append(f"\n{icon} **{e.action}** `{e.func}` from `{e.ip}` × {cnt}")
-        lines.append(f"> `{e.method} {safe_uri(e.uri)}`")
+        lines.append(f"> `{e.method} {md_escape(safe_uri(e.uri))}`")
 
         if (not EXFIL_GUARD) or INCLUDE_ARGS:
             arg = redact_secrets(e.args) if EXFIL_GUARD else e.args
             lines.append(f"> args: `{truncate(arg, ARG_MAX)}`")
 
-        if e.rule:
-            lines.append(f"> rule: `{e.rule[:140]}`")
+        if md_escape(e.rule):
+            lines.append(f"> rule: `{md_escape(e.rule)[:140]}`")
 
         if (not EXFIL_GUARD) or INCLUDE_BACKTRACE:
             bt = redact_secrets(e.backtrace) if EXFIL_GUARD else e.backtrace
             lines.append(f"> bt: `{truncate(bt, BT_MAX)}`")
-        lines.append(f"> @ `{e.file}:{e.line}` | pid={e.pid} rid={e.rid}")
+        lines.append(f"> @ `{md_escape(e.file)}:{e.line}` | pid={e.pid} rid={e.rid}")
     return truncate("\n".join(lines), MAX_CONTENT)
 
 def send_wecom(url: str, content: str) -> bool:
@@ -206,7 +214,7 @@ def reader(q: queue.Queue, stop: threading.Event):
         if not stop.is_set(): time.sleep(1)
 
 def dedup_key(e: Event):
-    return (e.func, e.ip, e.rule, e.action)
+    return (e.func, e.ip, md_escape(e.rule), e.action)
 
 def main():
     stop = threading.Event()
