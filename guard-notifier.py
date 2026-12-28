@@ -240,6 +240,11 @@ def main():
                 url = route(e)
                 if url:
                     by_url.setdefault(url, []).append((e, cnt))
+            # Prune stale dedup entries so the map cannot grow without bound.
+            now = time.time()
+            stale = [k for k, ts in last_sent.items() if now - ts >= DEDUP_WINDOW]
+            for k in stale:
+                del last_sent[k]
             for url, group in by_url.items():
                 if send_wecom(url, format_batch(group)):
                     for e, _ in group:

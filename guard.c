@@ -186,10 +186,12 @@ static int            whitelist_cap   = 0;
 
 /* Load-time flags: which context fields the loaded rules/whitelist
  * actually need.  Conditions with match_all=1 never force extraction. */
-static int guard_need_headers = 0;   /* any header / user_agent condition */
-static int guard_need_bt_file = 0;   /* any backtrace_file condition      */
+#include <stdatomic.h>
+static atomic_int atomic_store_explicit(&guard_need_headers, 0, memory_order_relaxed);   /* any header / user_agent condition */
+static atomic_int atomic_store_explicit(&guard_need_bt_file, 0, memory_order_relaxed);   /* any backtrace_file condition      */
 
 #define GUARD_MAX_RULE_TOKENS 16
+#define GUARD_MAX_PATTERN_TOKENS 64
 
 typedef struct {
     int *indices;
@@ -1241,10 +1243,10 @@ static void guard_update_need_flags(void)
             if (c->kind == GUARD_FIELD_HEADER_ANY ||
                 c->kind == GUARD_FIELD_HEADER_NAMED ||
                 c->kind == GUARD_FIELD_USER_AGENT) {
-                guard_need_headers = 1;
+                atomic_store_explicit(&guard_need_headers, 1, memory_order_relaxed);
             }
             if (c->kind == GUARD_FIELD_BT_FILE) {
-                guard_need_bt_file = 1;
+                atomic_store_explicit(&guard_need_bt_file, 1, memory_order_relaxed);
             }
         }
     }
@@ -1255,10 +1257,10 @@ static void guard_update_need_flags(void)
             if (c->kind == GUARD_FIELD_HEADER_ANY ||
                 c->kind == GUARD_FIELD_HEADER_NAMED ||
                 c->kind == GUARD_FIELD_USER_AGENT) {
-                guard_need_headers = 1;
+                atomic_store_explicit(&guard_need_headers, 1, memory_order_relaxed);
             }
             if (c->kind == GUARD_FIELD_BT_FILE) {
-                guard_need_bt_file = 1;
+                atomic_store_explicit(&guard_need_bt_file, 1, memory_order_relaxed);
             }
         }
     }
@@ -1271,23 +1273,15 @@ static void guard_hdr_map_dtor(zval *el)
 
 /* Display form of an HTTP_* server key suffix: "USER_AGENT" ->
  * "User-Agent".  Only used for the serialized blob. */
+/* All-lowercase so blob patterns agree with named-header lookups. */
 static void guard_header_display_name(const char *raw, size_t rawlen,
                                       char *out, size_t outsz)
 {
     size_t o = 0;
     size_t i;
-    int start = 1;
 
     for (i = 0; i < rawlen && o + 1 < outsz; i++) {
-        char ch = (raw[i] == '_') ? '-' : raw[i];
-        if (ch == '-') {
-            start = 1;
-        } else if (start) {
-            ch = (char)toupper((unsigned char)ch);
-            start = 0;
-        } else {
-            ch = (char)tolower((unsigned char)ch);
-        }
+        char ch = (raw[i] == '_') ? '-' : (char)tolower((unsigned char)raw[i]);
         out[o++] = ch;
     }
     out[o] = '\0';
@@ -1358,8 +1352,17 @@ static void guard_headers_build(void)
 
         smart_str_appendl(&blob, disp, strlen(disp));
         smart_str_appendl(&blob, ": ", 2);
-        smart_str_appendl(&blob, ZSTR_VAL(Z_STR_P(v)),
-                          ZSTR_LEN(Z_STR_P(v)));
+        /* Strip CR/LF so one blob line is always exactly one line. */
+        {
+            const char *val = ZSTR_VAL(Z_STR_P(v));
+            size_t vlen = ZSTR_LEN(Z_STR_P(v));
+            for (size_t j = 0; j < vlen; j++) {
+                char ch = val[j];
+                if (ch != '\n' && ch != '\r') {
+                    smart_str_appendc(&blob, ch);
+                }
+            }
+        }
         smart_str_appendc(&blob, '\n');
 
         {
@@ -1438,14 +1441,14 @@ static void guard_ctx_init(guard_match_ctx *ctx,
     ctx->user_agent     = NULL;
     ctx->backtrace_file = NULL;
 
-    if (guard_need_headers) {
+    if (atomic_load_explicit(&guard_need_headers, memory_order_relaxed)) {
         /* _SERVER may not be materialized yet (first hook of a request);
          * force the auto-global binding before reading it. */
         ensure_server_loaded();
         zend_string *ua = get_server_var("HTTP_USER_AGENT");
         ctx->user_agent = ua ? ZSTR_VAL(ua) : NULL;
     }
-    if (guard_need_bt_file) {
+    if (atomic_load_explicit(&guard_need_bt_file, memory_order_relaxed)) {
         ctx->backtrace_file = guard_backtrace_file(ctx->bt_file_buf,
                                                    sizeof(ctx->bt_file_buf));
     }
@@ -1566,6 +1569,7 @@ static void guard_load_file(const char *path,
     ssize_t nread;
     int lineno = 0;
     char *tokens[GUARD_MAX_RULE_TOKENS];
+    char *tokens[GUARD_MAX_PATTERN_TOKENS];
 
     while ((nread = getline(&line, &linecap, fp)) != -1) {
         lineno++;
@@ -1577,8 +1581,15 @@ static void guard_load_file(const char *path,
         /* A bare word with no separator is not a rule (historic
          * behaviour: no <TAB|space> separator -> skipped). */
         if (strpbrk(line, " \t") == NULL) continue;
+        
+        int nt = guard_tokenize_rule(line, tokens, GUARD_MAX_PATTERN_TOKENS);
+        if (nt > GUARD_MAX_RULE_TOKENS) {
+            php_error_docref(NULL, E_WARNING,
+                "guard: line %d of %s has %d tokens (conditions capped at %d); "
+                "pattern portion will be joined, excess conditions rejected",
+                lineno, path, nt, GUARD_MAX_RULE_TOKENS);
+        }
 
-        int nt = guard_tokenize_rule(line, tokens, GUARD_MAX_RULE_TOKENS);
         if (nt < 0) {
             php_error_docref(NULL, E_WARNING,
                 "guard: %s on line %d of %s; rule ignored",
