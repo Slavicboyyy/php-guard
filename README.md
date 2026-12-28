@@ -28,7 +28,7 @@ It supports PHP 7.0 through 8.7 (including the current git master).
 - Automatic rules reload when the rules or whitelist file mtime changes (checked in RINIT).
 - Rules, whitelist, and policy files are loaded through a hardened path: `O_NOFOLLOW`, owner/group checks (`guard.policy_owner`/`guard.policy_group`), refusal of world-writable and non-regular files, 4 MiB size limit.
 - Thread-safe rule access on ZTS builds.
-- **Syslog/journald channel** (`guard.log_channel=syslog|both`): BLOCK events also go to syslog (`php-guard`, `LOG_AUTH`/`LOG_PID`) where `journalctl` and existing infra see them — pairs with the shipped **fail2ban filter** (`packaging/fail2ban-filter.conf`) to ban hosts producing guard BLOCK events.
+- **Syslog/journald channel** (`guard.log_channel=syslog|both`): BLOCK events also go to syslog (`php-guard`, `LOG_AUTH`/`LOG_PID`) where `journalctl` and existing infra see them — pairs with the shipped **fail2ban filter**, installed per PHP version as `/etc/fail2ban/filter.d/php<version>-guard.conf`, to ban hosts producing guard BLOCK events.
 - Optional WeCom (WeChat Work) webhook notifier with deduplication, batching, rate-limit handling, source labelling (`src: …`), secret redaction, and webhook host allow-listing.
 
 ## Supported PHP Versions

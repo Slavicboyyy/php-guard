@@ -48,12 +48,21 @@ mapfile -d '' so_matches < <(find "$tmpdir" -type f -name 'guard.so' -print0)
 so_rel="usr/lib/php/${abi}/guard.so"
 ini_rel="etc/php/${ver}/mods-available/guard.ini"
 rules_rel="etc/php-guard/${ver}/rules.conf"
+rot_rel="etc/logrotate.d/php${ver}-guard"
+f2b_rel="etc/fail2ban/filter.d/php${ver}-guard.conf"
 
-for rel in "$so_rel" "$ini_rel" "$rules_rel"; do
+for rel in "$so_rel" "$ini_rel" "$rules_rel" "$rot_rel" "$f2b_rel"; do
   [[ -f "${tmpdir}/${rel}" && -s "${tmpdir}/${rel}" ]] || fail "Missing or empty payload file: $rel"
 done
 [[ "${so_matches[0]}" == "${tmpdir}/${so_rel}" ]] || fail "guard.so at unexpected path: ${so_matches[0]#"${tmpdir}/"}"
 
+# The per-version fail2ban filter must carry the substituted version in
+# its header/jail example, not the raw @PHP_VER@ placeholder.
+grep -q "php${ver}-guard" "${tmpdir}/${f2b_rel}" \
+  || fail "fail2ban filter not version-substituted (${f2b_rel})"
+grep -q "@PHP_VER@" "${tmpdir}/${f2b_rel}" \
+  && fail "raw @PHP_VER@ left in ${f2b_rel}"
+
 printf 'OK: %s %s (%s) Depends=%s\n' "$pkg" "$pkg_ver" "$arch" "$deps"
 printf 'PHP=%s ABI=%s\n' "$php_full" "$abi"
-printf 'Files: %s, %s, %s\n' "$so_rel" "$ini_rel" "$rules_rel"
+printf 'Files: %s, %s, %s, %s, %s\n' "$so_rel" "$ini_rel" "$rules_rel" "$rot_rel" "$f2b_rel"

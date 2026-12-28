@@ -342,7 +342,122 @@ jobs:
                 tests/test_guard_list_fields.php
           RC_FIELDS=$?
 
-          echo "=== Result: LOG=$RC_LOG BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ALLOW=$RC_ALLOW BYPASS=$RC_BYPASS FIELDS=$RC_FIELDS ==="
+          # ---- dir-policy mode reset (two sequential requests, php -S) ----
+          run_with_gdb "Dir policy mode reset" \
+            php $EXT -d guard.mode=log \
+                -d guard.rules_file= \
+                -d guard.log_file=/tmp/php-guard-mode-reset.log \
+                tests/test_policy_mode_reset.php
+          RC_MRESET=$?
+
+          # ---- proc_open()/pcntl_exec() env-map keys visible to rules ----
+          : > /tmp/php-guard-rules-env.txt
+          : > /tmp/php-guard-whitelist-env.txt
+
+          run_with_gdb "proc_open env maps" \
+            php $EXT -d guard.mode=block_pattern \
+                $OWN \
+                -d guard.allow_runtime_reload=1 \
+                -d guard.rules_file=/tmp/php-guard-rules-env.txt \
+                -d guard.whitelist_file=/tmp/php-guard-whitelist-env.txt \
+                -d guard.log_file=/tmp/php-guard-env.log \
+                tests/test_proc_open_env.php
+          RC_PENV=$?
+
+          # ---- mail() / mb_send_mail() hooks (mb part SKIPs w/o mbstring) ----
+          : > /tmp/php-guard-rules-mail.txt
+          : > /tmp/php-guard-whitelist-mail.txt
+
+          run_with_gdb "mail hooks" \
+            php $EXT -d guard.mode=block_pattern \
+                $OWN \
+                -d guard.allow_runtime_reload=1 \
+                -d guard.rules_file=/tmp/php-guard-rules-mail.txt \
+                -d guard.whitelist_file=/tmp/php-guard-whitelist-mail.txt \
+                -d guard.log_file=/tmp/php-guard-mail.log \
+                tests/test_mail_hooks.php
+          RC_MAIL=$?
+
+          # ---- log-only include/require + error_log visibility hooks ----
+          : > /tmp/php-guard-rules-inc.txt
+          : > /tmp/php-guard-whitelist-inc.txt
+
+          run_with_gdb "include/error_log visibility hooks" \
+            php $EXT -d guard.mode=log \
+                $OWN \
+                -d guard.include_hook=1 \
+                -d guard.error_log_hook=1 \
+                -d guard.allow_runtime_reload=1 \
+                -d guard.rules_file=/tmp/php-guard-rules-inc.txt \
+                -d guard.whitelist_file=/tmp/php-guard-whitelist-inc.txt \
+                -d guard.log_file=/tmp/php-guard-inc.log \
+                tests/test_include_hook.php
+          RC_INC=$?
+
+          # ---- per-rule action=log (staged rollout) ----
+          : > /tmp/php-guard-rules-al.txt
+          : > /tmp/php-guard-whitelist-al.txt
+
+          run_with_gdb "per-rule action=log" \
+            php $EXT -d guard.mode=block_pattern \
+                $OWN \
+                -d guard.allow_runtime_reload=1 \
+                -d guard.rules_file=/tmp/php-guard-rules-al.txt \
+                -d guard.whitelist_file=/tmp/php-guard-whitelist-al.txt \
+                -d guard.log_file=/tmp/php-guard-al.log \
+                tests/test_rule_action_log.php
+          RC_ALOG=$?
+
+          # ---- backtrace on LOG lines + ISO-8601 UTC timestamps ----
+          run_with_gdb "backtrace_log" \
+            php $EXT -d guard.mode=log \
+                -d guard.rules_file= \
+                -d guard.backtrace_log=1 \
+                -d guard.log_file=/tmp/php-guard-btlog.log \
+                tests/test_backtrace_log.php
+          RC_BTLOG=$?
+
+          # ---- request-variable capture on BLOCK lines ----
+          : > /tmp/php-guard-rules-rv.txt
+          : > /tmp/php-guard-whitelist-rv.txt
+
+          run_with_gdb "request vars capture" \
+            php $EXT -d guard.mode=block_pattern \
+                $OWN \
+                -d guard.log_request_vars=1 \
+                -d guard.allow_runtime_reload=1 \
+                -d guard.rules_file=/tmp/php-guard-rules-rv.txt \
+                -d guard.whitelist_file=/tmp/php-guard-whitelist-rv.txt \
+                -d guard.log_file=/tmp/php-guard-rv.log \
+                tests/test_request_vars.php
+          RC_RVARS=$?
+
+          # ---- cached log fd + rotation detection (includes ~2 s sleep) ----
+          run_with_gdb "log rotation" \
+            php $EXT -d guard.mode=log \
+                -d guard.rules_file= \
+                -d guard.log_file=/tmp/php-guard-rot.log \
+                tests/test_log_rotation.php
+          RC_ROT=$?
+
+          # ---- request_id format (boot segment + getrandom) ----
+          run_with_gdb "request id" \
+            php $EXT -d guard.mode=log \
+                -d guard.rules_file= \
+                -d guard.log_file=/tmp/php-guard-rid.log \
+                tests/test_request_id.php
+          RC_RID=$?
+
+          # ---- log_channel gating (syslog emits are best-effort) ----
+          run_with_gdb "syslog channel" \
+            php $EXT -d guard.mode=log \
+                -d guard.rules_file= \
+                -d guard.log_channel=syslog \
+                -d guard.log_file=/tmp/php-guard-sl.log \
+                tests/test_syslog_channel.php
+          RC_SYSLOG=$?
+
+          echo "=== Result: LOG=$RC_LOG BA=$RC_BA BP=$RC_BP EMPTY=$RC_EMPTY RL=$RC_RL NONE=$RC_NONE DIS=$RC_DIS POL=$RC_POL SYM=$RC_SYM ESC=$RC_ESC DEF=$RC_DEF OWNM=$RC_OWNM OWNW=$RC_OWNW ALLOW=$RC_ALLOW BYPASS=$RC_BYPASS FIELDS=$RC_FIELDS MRESET=$RC_MRESET PENV=$RC_PENV MAIL=$RC_MAIL INC=$RC_INC ALOG=$RC_ALOG BTLOG=$RC_BTLOG RVARS=$RC_RVARS ROT=$RC_ROT RID=$RC_RID SYSLOG=$RC_SYSLOG ==="
           [ $RC_LOG   -eq 0 ] && \
           [ $RC_BA    -eq 0 ] && \
           [ $RC_BP    -eq 0 ] && \
@@ -358,7 +473,17 @@ jobs:
           [ $RC_OWNW  -eq 0 ] && \
           [ $RC_ALLOW  -eq 0 ] && \
           [ $RC_BYPASS -eq 0 ] && \
-          [ $RC_FIELDS -eq 0 ]
+          [ $RC_FIELDS -eq 0 ] && \
+          [ $RC_MRESET -eq 0 ] && \
+          [ $RC_PENV   -eq 0 ] && \
+          [ $RC_MAIL   -eq 0 ] && \
+          [ $RC_INC    -eq 0 ] && \
+          [ $RC_ALOG   -eq 0 ] && \
+          [ $RC_BTLOG  -eq 0 ] && \
+          [ $RC_RVARS  -eq 0 ] && \
+          [ $RC_ROT    -eq 0 ] && \
+          [ $RC_RID    -eq 0 ] && \
+          [ $RC_SYSLOG -eq 0 ]
 
       - name: Memory check (valgrind, guard-only leaks)
         run: |

@@ -128,6 +128,7 @@ sudo apt-get install php8.6-guard
 - Example `rules.conf` into `/etc/php-guard/<version>/rules.conf`
 - Default `whitelist.conf` into `/etc/php-guard/<version>/whitelist.conf` (no active entries — fail-closed)
 - A logrotate snippet into `/etc/logrotate.d/php<version>-guard` (daily, keep 14, compress; edit the `postrotate` hook if you run PHP-FPM)
+- A fail2ban filter into `/etc/fail2ban/filter.d/php<version>-guard.conf` (per-version, like the logrotate snippet; enables banning hosts that produce BLOCK events — see "Syslog channel and fail2ban")
 - postinst enables the module for all SAPIs via `phpenmod`
 - prerm disables it via `phpdismod`
 
@@ -399,18 +400,20 @@ This makes console/cron-originated events attributable even though `REMOTE_ADDR`
 
 `guard.log_channel=syslog|both` additionally (or exclusively) writes **BLOCK events** to syslog via `openlog("php-guard", LOG_PID, LOG_AUTH)` — one bounded line per event (`func`, `rule`, `ip`, `uri`, `request_id`, a truncated `args` excerpt). These land in journald / `auth.log`, where `journalctl` and existing monitoring see them without tailing the guard log. `guard.log_file` is untouched in `syslog` mode (no file writes at all); `both` keeps the file.
 
-The package ships a ready fail2ban filter (`packaging/fail2ban-filter.conf`, installed as `/etc/fail2ban/filter.d/php-guard.conf`):
+The package ships a ready fail2ban filter, installed **once per PHP version** like the logrotate snippet (`packaging/fail2ban-filter.conf` → `/etc/fail2ban/filter.d/php<version>-guard.conf`; co-installed `phpX.Y-guard` packages never conflict, and each jail tails its own version's log):
 
 ```ini
-# jail.local
-[php-guard]
+# jail.local — example for PHP 8.4
+[php8.4-guard]
 enabled  = true
-filter   = php-guard
+filter   = php8.4-guard
 logpath  = /var/log/php8.4-guard.log
 maxretry = 2
 findtime = 600
 bantime  = 3600
 ```
+
+fail2ban itself is not a package dependency: the filter only becomes active when you enable a jail. `tests/check-deb.sh` asserts the per-version filter file is present and version-substituted in the built `.deb`.
 
 The filter matches `| BLOCK |` lines with the client IP in the `REMOTE_ADDR` field (`<HOST>`). Guard's field escaping (a literal `|` inside any field becomes `\|`) guarantees the unescaped ` | BLOCK\t` separator can only come from the log writer, so a crafted argument cannot forge a BLOCK line. CLI runs log `-` in that field and never match.
 

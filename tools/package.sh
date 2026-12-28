@@ -121,6 +121,7 @@ mkdir -p "$PKG_DIR/usr/lib/php/${EXT_DIR_NAME}"
 mkdir -p "$PKG_DIR/etc/php/${PHP_VER}/mods-available"
 mkdir -p "$PKG_DIR/etc/php-guard/${PHP_VER}/policy.d"
 mkdir -p "$PKG_DIR/etc/logrotate.d"
+mkdir -p "$PKG_DIR/etc/fail2ban/filter.d"
 mkdir -p "$PKG_DIR/DEBIAN"
 
 cp "${BUILD_DIR}/modules/${EXT_NAME}.so" "$PKG_DIR/usr/lib/php/${EXT_DIR_NAME}/${EXT_NAME}.so"
@@ -132,6 +133,17 @@ awk -v php_ver="$PHP_VER" '{
   gsub(/@PHP_VER@/, php_ver)
   print
 }' packaging/logrotate.conf > "$PKG_DIR/etc/logrotate.d/php${PHP_VER}-guard"
+
+# fail2ban filter for BLOCK events, one copy per PHP version (same
+# per-version scheme as the logrotate snippet above: the package owns
+# /etc/fail2ban/filter.d/php${PHP_VER}-guard.conf, so co-installed
+# phpX.Y-guard packages never conflict).  fail2ban itself is not a
+# dependency: the filter only becomes active when the operator enables
+# a jail (see the jail example inside the file).
+awk -v php_ver="$PHP_VER" '{
+  gsub(/@PHP_VER@/, php_ver)
+  print
+}' packaging/fail2ban-filter.conf > "$PKG_DIR/etc/fail2ban/filter.d/php${PHP_VER}-guard.conf"
 
 awk -v php_ver="$PHP_VER" -v deb_version="$DEB_VERSION" -v arch="$ARCH" '{
   gsub(/@PHP_VER@/, php_ver)
