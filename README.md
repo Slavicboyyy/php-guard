@@ -11,17 +11,20 @@ It supports PHP 7.0 through 8.7 (including the current git master).
 - Operating modes: `log`, `block_all` (unconditionally blocks before any regex — the only bypass-resistant mode), `block_pattern`, plus explicit `none`/`disabled`.
 - Secure directory policy system (`guard.policy_dir`) for per-path overrides (longest prefix match; loaded at MINIT with ownership checks and `O_NOFOLLOW`).
 - **Extended rule / whitelist syntax**: optional `field=pattern` conditions after the function and argument pattern. Supported fields: `file`, `backtrace_file`, `header`, `header.<Name>`, `user_agent`. Glob wildcards (`*`) and quoted values supported. Conditions are ANDed. Fully backward compatible with classic two-token rules.
+- **Shell-normalized matching**: for the process-execution functions (`exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`) rules are also evaluated against a shell-normalized copy of the arguments — quotes stripped, `\x`/octal and `$'…'` ANSI-C escapes decoded, `${IFS}`/`$IFS` expanded, unquoted newlines/tabs folded — so `c'a't` and `cat${IFS}` obfuscations still hit plain rules.
+- **Bounded array rendering**: array arguments render as `[elem1 elem2 …]` (up to 8 elements) instead of opaque `<array>`, making `proc_open(['/bin/sh','-c',$cmd])` and `pcntl_exec` argv visible to rules.
 - Configurable behaviour when no usable rules exist in `block_pattern` mode (`guard.empty_rules_action`, **default `block`** — fail-closed).
 - Per-request log line cap (`guard.max_log_lines_per_request`, default 1000) with a single `TRUNCATED` line.
 - Log file size cap (`guard.max_log_size`, default 100 MiB); skips writes with a warning until rotated.
-- **Argument length cap** (`guard.max_arg_length`, default 64 KiB) — bounds the string used for regex matching and logging.
-- CLI context in logs: `[cli:user=…,script=…,parent=…]` for `cli`/`phpdbg` SAPIs.
+- **Argument length cap** (`guard.max_arg_length`, default 64 KiB) — bounds the string used for regex matching and logging; in blocking modes an oversize capture is blocked with the synthetic rule `(oversize_args)` (fail-closed), and logged captures are truncated with an explicit ` ...[guard:TRUNCATED]` marker.
+- CLI context in logs: `[cli:user=…,script=…,parent=…]` for `cli`/`phpdbg` SAPIs (with `guard.backtrace=1`).
 - `guard_reload()` gated behind `guard.allow_runtime_reload` (default `0`).
-- Startup warnings for uncovered sinks (`ffi.enable=true`, `imap`, `mailparse`).
+- Startup warnings for uncovered sinks (`ffi.enable=true`, `imap`, `mailparse`, and `mail()`'s sendmail argument-injection surface).
 - Optional separate allow-log file.
 - Automatic rules reload when the rules or whitelist file mtime changes (checked in RINIT).
+- Rules, whitelist, and policy files are loaded through a hardened path: `O_NOFOLLOW`, owner/group checks (`guard.policy_owner`/`guard.policy_group`), refusal of world-writable and non-regular files, 4 MiB size limit.
 - Thread-safe rule access on ZTS builds.
-- Optional WeCom (WeChat Work) webhook notifier with deduplication, batching, rate-limit handling, and source labelling (`src: …`).
+- Optional WeCom (WeChat Work) webhook notifier with deduplication, batching, rate-limit handling, source labelling (`src: …`), secret redaction, and webhook host allow-listing.
 
 ## Supported PHP Versions
 
@@ -135,7 +138,7 @@ sudo phpenmod -v 8.6 guard
 * `guard.c` – main C extension source
 * `config.m4` – Autotools configuration
 * `build.sh` – multi-version build script
-* `tools/package.sh` – generates the Debian packages (`phpX.Y-guard`)
+* `tools/package.sh` – generates the Ubuntu packages (`phpX.Y-guard`)
 * `guard-notifier.py` – WeCom notifier daemon
 * `notifier.env.example` – example environment file for the notifier
 * `docs/` – detailed documentation in English, Polish, and Chinese

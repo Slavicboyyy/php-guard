@@ -59,20 +59,27 @@ The extension is regularly tested against PHP 8.6 (GA) and 8.7 (git master).
 - Hooks the listed dangerous functions and `eval()`.
 - Three main operating modes plus an explicit `none`/`disabled` state.
 - Directory policies via `policy.d/` (INI-style files that override mode and allow-log per path prefix; longest match wins).
+- Extended rule / whitelist syntax with optional `field=pattern` conditions (`file`, `backtrace_file`, `header`, `header.<Name>`, `user_agent`), glob wildcards and quoted values; ANDed; classic two-token rules fully supported.
+- Shell-normalized rule matching for the process functions (`exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`): rules are also evaluated against a normalized copy of the arguments (quotes stripped, `\x`/octal and `$'…'` ANSI-C escapes decoded, `${IFS}`/`$IFS` expanded to a space, unquoted newlines/tabs folded).
+- Bounded array rendering: array arguments render as `[elem1 elem2 …]` (strings/ints inlined, up to 8 elements, nesting depth 1) so `proc_open(['/bin/sh','-c',$cmd])` and `pcntl_exec` argv are visible to rules.
 - Per-request log line cap (`guard.max_log_lines_per_request`, default 1000); after the cap, one `TRUNCATED` line is emitted and further lines are suppressed for that request.
 - Log file size cap (`guard.max_log_size`, default 104857600 = 100 MiB); writes are skipped with a single warning until the file is rotated.
+- Argument length cap (`guard.max_arg_length`, default 65536 = 64 KiB): bounds the string used for regex matching and logging; in blocking modes an oversize capture is blocked with the synthetic rule `(oversize_args)` (fail closed), and logged captures are truncated with an explicit ` ...[guard:TRUNCATED]` marker.
+- CLI context in log lines (`[cli:user=…,script=…,parent=…]`) for the `cli`/`phpdbg` SAPIs when `guard.backtrace=1`.
 - `guard_reload()` gated by `guard.allow_runtime_reload` (default `0`).
-- Startup warnings when `ffi.enable=true`, or when `imap` / `mailparse` extensions are loaded (uncovered sinks — see Known Limitations).
+- Startup warnings when `ffi.enable=true`, when `imap` / `mailparse` extensions are loaded (uncovered sinks — see Known Limitations), and about `mail()`'s 5th-parameter sendmail argument-injection surface.
 - `guard.empty_rules_action` (`allow` / `block` / `log`) controls behaviour when no usable rules are loaded (**default `block`** — fail-closed).
 - Optional separate allow-log file.
 - Automatic rules reload when the rules or whitelist file mtime changes (checked in RINIT).
+- Hardened loading for rules, whitelist and policy files: `O_NOFOLLOW`, owner/group checked against `guard.policy_owner` / `guard.policy_group`, refusal of world-writable and non-regular files, 4 MiB size limit.
 - Fast path for small rule sets; hash index when ≥ 200 rules.
 - Thread-safe rule access on ZTS builds (mutex-protected).
 - Additional process-wide mutex for serializing log writes.
 - Robust argument extraction and improved escaping (`\n`, `\r`, `\t`, `\\`, `|`, `\0`, `<`, `>`, `?`).
 - Warning logged when a regex fails to compile (rule is ignored).
-- Optional WeCom (WeChat Work) webhook notifier with deduplication, batching, and rate-limit handling.
+- Optional WeCom (WeChat Work) webhook notifier with deduplication, batching, rate-limit handling, source labelling (`src: …`), secret redaction (exfil guard) and webhook host allow-listing.
 - Default rules path: `/etc/php-guard/<PHP_MAJOR.MINOR>/rules.conf`
+- Default whitelist path: `/etc/php-guard/<PHP_MAJOR.MINOR>/whitelist.conf`
 - Default policy directory: `/etc/php-guard/<PHP_MAJOR.MINOR>/policy.d`
 - Default log path: `/var/log/php-<PHP_MAJOR.MINOR>-guard.log`
 
@@ -80,7 +87,7 @@ The extension is regularly tested against PHP 8.6 (GA) and 8.7 (git master).
 
 ### APT Repository (recommended)
 
-Official Debian packages are published to a signed APT repository hosted on GitHub Pages.
+Official Ubuntu packages are published to a signed APT repository hosted on GitHub Pages.
 
 - **Repository URL:** https://wieslawgolec.github.io/php-guard-apt
 - **Signing key:** https://wieslawgolec.github.io/php-guard-apt/KEY.gpg
@@ -118,6 +125,8 @@ sudo apt-get install php8.6-guard
 - `guard.so` into the PHP extension directory
 - `guard.ini` (`extension=guard.so`) into `/etc/php/<version>/mods-available/`
 - Example `rules.conf` into `/etc/php-guard/<version>/rules.conf`
+- Default `whitelist.conf` into `/etc/php-guard/<version>/whitelist.conf` (no active entries — fail-closed)
+- A logrotate snippet into `/etc/logrotate.d/php<version>-guard` (daily, keep 14, compress; edit the `postrotate` hook if you run PHP-FPM)
 - postinst enables the module for all SAPIs via `phpenmod`
 - prerm disables it via `phpdismod`
 
@@ -151,7 +160,7 @@ extension=guard.so
 
 guard.log_file=/var/log/php-8.6-guard.log
 guard.rules_file=/etc/php-guard/8.6/rules.conf
-guard.whitelist_file=
+guard.whitelist_file=/etc/php-guard/8.6/whitelist.conf
 guard.allow_log_file=
 guard.policy_dir=/etc/php-guard/8.6/policy.d
 guard.policy_owner=root
@@ -162,6 +171,7 @@ guard.empty_rules_action=block
 guard.allow_runtime_reload=0
 guard.max_log_lines_per_request=1000
 guard.max_log_size=104857600
+guard.max_arg_length=65536
 ```
 
 All settings are `PHP_INI_SYSTEM` (including `guard.mode`). Directory-specific overrides are handled by policy files, not `.user.ini`.
@@ -170,6 +180,7 @@ Default values:
 
 - `guard.log_file` → `/var/log/php-<PHP_MAJOR.MINOR>-guard.log`
 - `guard.rules_file` → `/etc/php-guard/<PHP_MAJOR.MINOR>/rules.conf`
+- `guard.whitelist_file` → `/etc/php-guard/<PHP_MAJOR.MINOR>/whitelist.conf`
 - `guard.policy_dir` → `/etc/php-guard/<PHP_MAJOR.MINOR>/policy.d`
 - `guard.policy_owner` / `guard.policy_group` → `root`
 - `guard.mode` → `log`
@@ -178,6 +189,7 @@ Default values:
 - `guard.allow_runtime_reload` → `0` (disabled)
 - `guard.max_log_lines_per_request` → `1000`
 - `guard.max_log_size` → `104857600` (100 MiB)
+- `guard.max_arg_length` → `65536` (64 KiB)
 
 `guard.empty_rules_action` controls what happens in `block_pattern` mode when no usable rules are loaded:
 
@@ -194,6 +206,12 @@ The default is now **`block`** (fail-closed). This is the recommended setting fo
 `guard.max_log_lines_per_request` — bounds the number of guard log lines written per request. Once the cap is reached, one `TRUNCATED` line is emitted and further calls are silently not logged. `0` disables the cap. This bounds the damage from a single-request log flood (e.g. a loop calling `putenv()`).
 
 `guard.max_log_size` — if the current log file size exceeds this many bytes, writes are skipped and a single warning is emitted until the file is rotated. `0` disables the cap. The extension does not rotate the file — see Log Rotation in Security Considerations.
+
+`guard.max_arg_length` — hard cap (default 65536 = 64 KiB, `0` disables) on the stringified argument string that is regex-matched and logged per hooked call. Without it, a single `exec()`/`eval()` call with a multi-megabyte argument (bounded only by `post_max_size` / `memory_limit`) would be captured, escaped, regex-scanned whole and appended as one huge log line: memory/CPU amplification and a one-request disk-fill vector. When the cap is exceeded:
+
+- the logged capture is truncated to the cap and ends with the explicit marker ` ...[guard:TRUNCATED]`, so operators can tell a truncated capture from a complete one;
+- in blocking modes the call is blocked with the synthetic rule `(oversize_args)` — a capture beyond the cap cannot be evaluated reliably, so the call fails closed;
+- in `log` mode nothing is blocked; only the truncated capture is logged.
 
 ## Directory Policies
 
@@ -284,23 +302,108 @@ Matching semantics (for both rules and whitelist):
 
 Unknown field names are a load-time parse error (so a typo cannot silently disable a constraint). Existing two-token rules load unchanged.
 
+Additional load-time validation and warnings:
+
+- A line with more than 32 tokens is rejected with a warning at load time.
+- Unterminated quotes or over-long tokens ignore the whole line with a warning.
+- A stray token after the conditions (e.g. an unquoted pattern containing spaces) rejects the line — quote the pattern instead.
+- A known field name written where the argument pattern belongs (e.g. `exec user_agent=*`) is rejected with a hint (did you mean `exec * user_agent=*`?).
+- **Whitelist entries keyed on client-controlled `header.*` / `user_agent` conditions emit a warning at load time**: any request can spoof those headers, so such a whitelist is a full bypass by construction.
+
+`header.<Name>` conditions are case-insensitive; names are normalized to lowercase with `_` converted to `-` (so `header.X-Requested-With` matches the `HTTP_X_REQUESTED_WITH` server variable). Glob metacharacters in a header *name* are rejected (they can never match).
+
 Whitelist entries override blacklist matches for the same function (and now also for the same file/header conditions when present).
+
+### How arguments are stringified and matched
+
+Rules match against the **stringified** arguments of the hooked call:
+
+| Argument type | Representation          |
+|---------------|-------------------------|
+| string        | Its bytes               |
+| int           | Decimal digits          |
+| float         | Decimal (via `serialize_precision`) |
+| bool          | `true` / `false`        |
+| null          | `null`                  |
+| array         | Bounded summary: `[elem1 elem2 …]` — strings/ints inlined, up to 8 elements, nesting depth 1; deeper or empty arrays render as `<array>` |
+| object        | `<object>`              |
+| reference     | `<reference>`           |
+
+This bounded rendering makes `proc_open(['/bin/sh','-c',$cmd])` and `pcntl_exec($path, $argv)` visible to rules — the array elements are part of the matched string.
+
+**Shell-normalized pass.** For the process-execution functions (`exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`) the rules are evaluated twice: once against the raw stringified arguments, and once against a *shell-normalized* copy:
+
+- single and double quotes are stripped (`c'a't /etc/passwd` → `cat /etc/passwd`);
+- `\x` hex, octal and `$'…'` ANSI-C escape sequences are decoded (`$'ca\x74'` → `cat`);
+- `${IFS}` and bare `$IFS` are expanded to a space (`cat${IFS}/etc/passwd` → `cat /etc/passwd`);
+- unquoted newlines, carriage returns and tabs are folded to spaces.
+
+If either the raw or the normalized form matches a rule, the call is blocked. This closes the classic quoting and `${IFS}` evasions for these functions — but it is still a best-effort heuristic, not a guarantee (see Security Considerations).
+
+The whole stringified argument string (raw and normalized) is bounded by `guard.max_arg_length`.
 
 ## Log Format
 
 ```
-[2026-12-24 15:00:00] | 12345 | 12345-1703250000123456 | 192.168.1.100 | example.com | /index.php | GET | Mozilla/5.0 | exec | ls \| grep foo | /var/www/app.php:42 | BLOCK	(.*)(;|\||&&|\$\(|`)(.*)	@index.php:12 >> handle@/var/www/app.php:38 >> exec@/var/www/app.php:42
+[2026-12-24 15:00:00] | 12345 | 12345-1703250000123456 | 192.168.1.100 | example.com | /index.php | GET | Mozilla/5.0 | exec | ls \| grep foo | /var/www/app.php:42 | BLOCK\t(.*) (;|\||&&|\$\(|`)(.*)\t@index.php:12 >> handle@/var/www/app.php:38 >> exec@/var/www/app.php:42
 ```
 
 12 pipe-separated fields; the last field contains three tab-separated values: `action`, `rule`, `backtrace`.
 
 Special characters in arguments and rules are escaped before logging (`\n`, `\r`, `\t`, `\\`, `|`, `\0`, `<`, `>`, `?`).
 
+Special values in the last field:
+
+- `action` is one of `BLOCK`, `LOG`, `ALLOW`, `NONE`, or the synthetic `TRUNCATED` (per-request log line cap reached).
+- `rule` can be a synthetic value: `(no_rules)` (empty ruleset in `block_pattern` mode) or `(oversize_args)` (argument capture exceeded `guard.max_arg_length` and the call failed closed).
+- An argument capture truncated by `guard.max_arg_length` ends with the literal marker ` ...[guard:TRUNCATED]`.
+
+### CLI context
+
+When `guard.backtrace=1` and the SAPI is `cli` or `phpdbg`, the backtrace field of **every** entry (including LOG/ALLOW, which normally carry no frame list) is annotated with:
+
+```
+[cli:user=root(sudo:alice),script=/var/www/cron/job.php,parent=cron]
+```
+
+- `user` — effective Unix user of the PHP process; when launched via `sudo`, the invoking human is noted as `root(sudo:alice)`; unresolvable users fall back to `uid:<number>`.
+- `script` — entry-point script (what the CLI SAPI is executing; falls back to `$_SERVER['SCRIPT_FILENAME']`, then `argv[0]`).
+- `parent` — parent process name from `/proc/<ppid>/comm` (Linux only; distinguishes `cron`, `bash`, `sudo`, `supervisord`, …).
+
+This makes console/cron-originated events attributable even though `REMOTE_ADDR` / `HTTP_HOST` are `-` for CLI runs.
+
 ## WeCom Notifier
 
-See `guard-notifier.py` and `notifier.env.example`.
+See `guard-notifier.py` and `notifier.env.example`. The notifier is a separate process that tails the guard log and forwards events to WeCom (WeChat Work) webhooks — do not merge it into the PHP request path.
 
-Key behaviour: required `WECOM_URL_BLOCK`, optional allow/log webhooks, deduplication, batching, rate-limit handling, content truncation. Runs as a separate process — do not merge it into the PHP request path.
+Configuration (environment variables, see `notifier.env.example`):
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `WECOM_URL_BLOCK` | — (required) | Webhook for BLOCK events |
+| `WECOM_URL_ALLOW` | empty | Webhook for ALLOW events |
+| `WECOM_URL_LOG` | empty | Webhook for LOG events |
+| `PHPGUARD_LOG` | `/var/log/php-guard.log` | Guard log to tail |
+| `MIN_ACTION` | `BLOCK` | Minimum action level to forward (`LOG` < `ALLOW` < `BLOCK`) |
+| `ALLOW_FUNC_FILTER` | empty | Comma list: only these functions produce ALLOW notices |
+| `DEDUP_WINDOW` / `BATCH_WINDOW` / `BATCH_MAX` | `300` / `15` / `30` | Dedup window (s), batch window (s), max events per batch |
+| `RATE_LIMIT_PER_MIN` | `18` | Max messages per minute; WeCom errcode `45009` additionally sleeps 60 s |
+| `MAX_CONTENT` | `3800` | Max message size (bytes) |
+| `NOTIFIER_SOURCE_LABEL` | empty | Hardcoded `src: …` origin label; when empty it is resolved automatically (hostname → FQDN → `HTTP_HOST` → `REMOTE_ADDR`) |
+| `NOTIFIER_EXFIL_GUARD` | `1` | Exfil guard on: redact secret-looking values (`password=`, `token=`, `api_key=`, … → `***`) and strip URI query strings |
+| `NOTIFIER_INCLUDE_ARGS` | `0` | Include `args:` in notices (omitted while the exfil guard is on) |
+| `NOTIFIER_INCLUDE_BACKTRACE` | `0` | Include `bt:` in notices |
+| `NOTIFIER_INCLUDE_URI_QUERY` | `0` | Include the URI query string (redacted) |
+| `NOTIFIER_ARG_MAX` / `NOTIFIER_BT_MAX` | `80` / `160` | Max length of the args/backtrace fields in notices |
+| `NOTIFIER_ALLOWED_WEBHOOK_HOSTS` | `qyapi.weixin.qq.com` | Webhook host allowlist |
+
+Hardening built into the notifier:
+
+- **Webhook URL validation at startup** — every configured webhook must be `https://`, carry no credentials, and its host must be in `NOTIFIER_ALLOWED_WEBHOOK_HOSTS`.
+- **Source labelling** — each notice is prefixed with `src: <label>` so multi-server aggregations are distinguishable.
+- **Exfil guard** — notices sent to an external webhook are minimized by default: args and backtraces are omitted, the URI query string is stripped, and secret-looking values are redacted.
+- **Markdown escaping** — every field interpolated into the WeCom markdown message is escaped, so a crafted `User-Agent`/`REMOTE_ADDR` cannot inject markdown into the admin's WeCom client.
+- **Backpressure** — a full internal queue drops events with a rate-limited warning instead of blocking or growing unbounded.
 
 ## Performance
 
@@ -324,13 +427,14 @@ The correct way to think about php-guard is: **detection, friction, and audit tr
 
 ### `block_pattern` is a heuristic, not a control
 
-`block_pattern` matches POSIX Extended Regular Expressions against the **stringified** arguments of hooked functions. This is trivially bypassable. Concrete examples of bypasses against typical `exec` rules such as `exec  (.*)(;|\||&&|\$\(|`)(.*)`:
+`block_pattern` matches POSIX Extended Regular Expressions against the **stringified** arguments of hooked functions. This is trivially bypassable. For the process functions the extension additionally matches against a **shell-normalized** copy of the arguments (quotes stripped, escapes decoded, `${IFS}` expanded — see [Rules and Whitelist Format](#rules-and-whitelist-format)), which defeats the classic quoting and `${IFS}` evasions listed below. The remaining bypasses are still real:
 
 - **String concatenation.** `exec("ls" . " -la /etc/passwd")` — the pattern matches on the joined string, and any rule that only matches `;`, `|`, or backticks will not fire on a benign command.
 - **Base64 decoding.** `exec(base64_decode("..."))` — the arguments to `exec` at the time the hook fires are the *decoded* command. Whether the rule matches then depends on whether the decoded string contains shell metacharacters. If the decoded string is `id`, no rule may match.
 - **Character construction.** `exec(chr(105).chr(100))` — the arguments are `id` at hook time, same as the previous case.
-- **Shell quoting.** `exec("c'a't /etc/passwd")` — the shell sees `cat`. The string seen by PHP is `c'a't /etc/passwd` and a rule designed to catch `cat` will not fire.
-- **`${IFS}`.** `exec("cat${IFS}/etc/passwd")` — same problem.
+- **Shell quoting.** `exec("c'a't /etc/passwd")` — the shell sees `cat`. The raw string seen by PHP (`c'a't /etc/passwd`) will not match a `cat` rule, but the shell-normalized copy **will** — for the seven process functions. Non-process hooks (`eval`, `putenv`, …) have no normalized pass.
+- **`${IFS}`.** `exec("cat${IFS}/etc/passwd")` — likewise expanded only in the normalized pass for process functions.
+- **Normalization gaps.** The normalizer is best-effort: dash has no ANSI-C quoting (decoding it is over-normalization and fails *safe*), quoting contexts interact in complex ways, and variables other than `${IFS}` are not expanded at all (`cat $HOME/x`, `cat ${HOME}/x`).
 
 If the rule catches the decoded/executed string, you get block. If it does not (because the attacker constructed the string to avoid your pattern), you get through. **Regex-based detection of arbitrary shell commands is not solvable.**
 
@@ -353,34 +457,23 @@ If the rule catches the decoded/executed string, you get block. If it does not (
 
 ### The rules file is part of the trusted computing base
 
-`guard.rules_file` and `guard.whitelist_file` are `PHP_INI_SYSTEM`, which prevents `ini_set()`. It does not prevent an attacker with filesystem write access from modifying the file contents. Ensure:
+`guard.rules_file` and `guard.whitelist_file` are `PHP_INI_SYSTEM`, which prevents `ini_set()`. It does not prevent an attacker with filesystem write access from modifying the file contents. The extension enforces part of this at load time — files are opened with `O_NOFOLLOW`, the owner/group must match `guard.policy_owner` / `guard.policy_group` (default `root:root`), world-writable and non-regular files are refused, and files larger than 4 MiB are rejected. Nonetheless, ensure:
 
 - The rules file is owned by root (or the administrative user).
 - The rules file is not writable by the PHP worker user or its group.
 - The rules directory is not writable by anyone except the admin.
 
-If the PHP worker can write to the rules file, the attacker can rewrite the rules to allow everything and then trigger a reload.
+If the PHP worker can write to the rules file, the attacker can rewrite the rules to allow everything and then trigger a reload. (An unreadable, missing or rejected rules file results in `rules_count=0`, at which point the fail-closed `guard.empty_rules_action=block` default takes over.)
 
 ### Argument stringification loses information
 
-Rules match against stringified arguments. The stringification used by php-guard maps:
-
-| Argument type | Representation          |
-|---------------|-------------------------|
-| string        | Its bytes               |
-| int           | Decimal digits          |
-| float         | Decimal (via `serialize_precision`) |
-| bool          | `true` / `false`        |
-| null          | `null`                  |
-| array         | `<array>`               |
-| object        | `<object>`              |
-| reference     | `<reference>`           |
-
-A rule that matches on `<object>` or `<array>` is not matching the real value. Two arrays containing the same shell command will not be inspected — they will appear as `<array>` to the rule layer. This is a known limitation; the extension does not recursively walk array or object arguments.
+Rules match against stringified arguments (see the table in [Rules and Whitelist Format](#rules-and-whitelist-format)). Arrays are rendered as bounded summaries (up to 8 elements, depth 1), so `proc_open(['/bin/sh','-c',$cmd])` is visible to rules, but nested structures beyond depth 1 collapse to `<array>` and **objects** are never walked — they appear as `<object>` regardless of their contents. A rule matching `<object>` or a nested `<array>` is not matching the real value. This is a known limitation; the extension does not recursively walk deep structures.
 
 ### Log rotation
 
 The extension does not rotate `guard.log_file` or `guard.allow_log_file`. Place them on a rotation-managed path (logrotate, a journald-derived log, or a mounted log volume) or set `guard.max_log_size` and rotate externally. Without one of these, log files grow unbounded.
+
+The Ubuntu package ships an example `/etc/logrotate.d/php<version>-guard` snippet (daily, keep 14, compress, `delaycompress`); uncomment its `postrotate` reload hook if you run PHP-FPM.
 
 `guard.max_log_size` stops writes when the file exceeds the configured size — this is a safety valve, not a substitute for rotation. Once the threshold is crossed, the extension skips further writes to that path until the file is rotated or truncated.
 
@@ -406,7 +499,7 @@ For directories where the application does not need shell execution, `block_all`
 
 `guard_escape()` escapes `\n`, `\r`, `\t`, `\\`, `|`, `\0`, `<`, `>`, and `?` before writing to the log. This preserves the `|`-delimited field structure and prevents a forged log record from a field that contains a newline. Downstream parsers must not treat escaped sequences like `\n` inside a field as a record delimiter — they are literal text.
 
-The webhook notifier is responsible for its own content escaping if it forwards raw log lines. The current `guard-notifier.py` truncates and rate-limits but does not re-escape — verify with the WeCom API if the content field is HTML- or markdown-parsed.
+The webhook notifier is responsible for its own content escaping if it forwards raw log lines. The current `guard-notifier.py` builds WeCom markdown and escapes every interpolated field (backticks, asterisks, brackets, parentheses), truncates and rate-limits — verify with the WeCom API if you change the message format.
 
 ## Known Limitations
 
@@ -414,8 +507,8 @@ The webhook notifier is responsible for its own content escaping if it forwards 
 
 php-guard hooks a fixed list of internal functions and `eval()`. The following known execution sinks are **not** hooked:
 
-- `mail()`, `mb_send_mail()`, `error_log()` — all can be used in `LD_PRELOAD`-style attacks (see "The `putenv` / `LD_PRELOAD` chain" below).
-- `imap_open()` — CVE-2018-19518 style RCE via crafted mailbox strings.
+- `mail()`, `mb_send_mail()`, `error_log()` — all can be used in `LD_PRELOAD`-style attacks (see "The `putenv` / `LD_PRELOAD` chain" below). The extension emits a startup warning that `mail()`'s 5th parameter (`additional_params`) is a sendmail argument-injection vector.
+- `imap_open()` — CVE-2018-19518 style RCE via crafted mailbox strings. A startup warning is emitted when the `imap` extension is loaded.
 - `FFI::cdef()` — usable from a web request only when `ffi.enable=true` in `php.ini`. The default `preload` blocks it. The extension emits a startup warning when `ffi.enable` is `true`.
 - `ReflectionFunction` — a reflection API, not an execution sink on its own. Only exploitable in combination with another primitive.
 - `create_function()` — PHP 7.x only; removed in PHP 8.0.
@@ -437,11 +530,11 @@ Because `putenv()` is hooked, `block_all` and `block_pattern` (with a rule match
 
 ### Argument stringification
 
-Rules match against the stringified representation of arguments, not the real values. See the table in Security Considerations. `array` and `object` arguments appear as `<array>` / `<object>` and are not walked. A rule matching `<object>` is not matching the real value.
+Rules match against the stringified representation of arguments, not the real values. See the table in [Rules and Whitelist Format](#rules-and-whitelist-format). Arrays are rendered as bounded summaries (up to 8 elements, depth 1) — sufficient for `proc_open`/`pcntl_exec` argv, but nested arrays collapse to `<array>` and **objects** always appear as `<object>` and are never walked.
 
 ### Failed regexes are silently ignored
 
-If `regcomp()` fails on a rule line, a warning is emitted and the rule is ignored. If every rule in the file fails to compile, `rules_count` becomes 0 and the `guard.empty_rules_action` policy applies. With the default `empty_rules_action=block`, this fails closed (blocks). The legacy `allow` value would silently disable blocking.
+If `regcomp()` fails on a rule line, a warning is emitted and the rule is ignored. If every rule in the file fails to compile, `rules_count` becomes 0 and the `guard.empty_rules_action` policy applies. With the default `empty_rules_action=block`, this fails closed (blocks). The legacy `allow` value would silently disable blocking. The same applies to lines rejected by the condition validation (unknown field, unterminated quote, stray token).
 
 ### Auto-reload timing
 
@@ -457,25 +550,27 @@ Backtrace is limited to 5 frames and ignores arguments. It is intended for ident
 
 ### `request_id` uniqueness
 
-`request_id` is generated as `pid-nanoseconds-counter`. It is unique per process and per request, but two workers on different hosts can produce the same `request_id` for the same nanosecond if their clocks are aligned and the counter happens to match. Treat `request_id` as a correlation aid, not a globally unique primary key.
+`request_id` is generated in RINIT as `<32 hex digits>-<pid>-<nanoseconds>-<counter>`; the hex portion is 128 random bits from `/dev/urandom` (on systems without it, a weaker pid/time/clock/rand mix is used). With urandom this is unique across workers and hosts for practical purposes. On the no-urandom fallback path, treat `request_id` as a correlation aid, not a globally unique primary key.
 
 ### Performance for the new caps
 
-`guard.max_log_lines_per_request` and `guard.max_log_size` add an integer compare per log write and one `fstat()` per `guard_open_log()` call. The `fstat()` on every write is negligible on local filesystems but adds a syscall per hooked call. In high-rate `log` mode, consider setting `max_log_lines_per_request` low (e.g. 50) to reduce the total write rate.
+`guard.max_log_lines_per_request` and `guard.max_log_size` add an integer compare per log write and one `fstat()` per `guard_open_log()` call. The `fstat()` on every write is negligible on local filesystems but adds a syscall per hooked call. In high-rate `log` mode, consider setting `max_log_lines_per_request` low (e.g. 50) to reduce the total write rate. `guard.max_arg_length` bounds the worst-case per-call capture work (stringify + escape + regex), which is the more important cap under a flood.
 
 ## Design Notes
 
 - Whitelist takes precedence over blacklist.
 - Hash table is built only when the rule count reaches 200.
-- `request_id` is generated in RINIT as `pid-nanoseconds-counter` and released in RSHUTDOWN.
+- `request_id` is generated in RINIT as `<hex32>-<pid>-<nanoseconds>-<counter>` (128 random bits from `/dev/urandom`) and released in RSHUTDOWN.
+- HTTP headers are cached per request: the cache is built lazily on the first `header`/`user_agent` condition evaluation of a request and freed in RSHUTDOWN; requests whose rules need no headers never build it.
 - All special characters in arguments and rules are escaped before logging.
+- Process-function calls are matched twice (raw and shell-normalized argument string); both are bounded by `guard.max_arg_length`.
 - ZTS mutex protects all rule-table mutations and lookups.
 - An additional always-available mutex serializes log writes within a process.
 - The module entry is registered as `"guard"`.
-- `guard.rules_file`, `guard.whitelist_file`, and `guard.policy_dir` are **trusted computing base** paths. They must not be writable by the PHP worker user. `PHP_INI_SYSTEM` prevents `ini_set()` but does not prevent filesystem write access by an attacker who already has code execution.
+- `guard.rules_file`, `guard.whitelist_file`, and `guard.policy_dir` are **trusted computing base** paths. They must not be writable by the PHP worker user. `PHP_INI_SYSTEM` prevents `ini_set()` but does not prevent filesystem write access by an attacker who already has code execution. The loader itself enforces `O_NOFOLLOW`, owner/group and world-writability checks, and a 4 MiB size limit on these files.
 - `block_all` is the only mode that is not bypassable by argument obfuscation.
 - `guard_reload()` is intentionally disabled by default (`allow_runtime_reload=0`) so userland code cannot trigger reloads.
-- Log rotation is the operator's responsibility; the extension does not rotate.
+- Log rotation is the operator's responsibility; the extension does not rotate (the package ships a logrotate example).
 
 ---
 
