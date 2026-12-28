@@ -2109,6 +2109,155 @@ static FILE *guard_open_log(const char *path)
     return fp;
 }
 
+/* --------------------------------------------------------------------- */
+/* CLI invocation context                                                */
+/* --------------------------------------------------------------------- */
+
+static zend_bool guard_is_cli_sapi(void)
+{
+    const char *name = sapi_module.name;
+    return name != NULL &&
+           (strcmp(name, "cli") == 0 || strcmp(name, "phpdbg") == 0);
+}
+
+/* Effective Unix user of the PHP process, e.g. "alice".
+ * If launched via sudo, note the invoking human as well:
+ * "root(sudo:alice)".  Uses getpwuid_r() so it is safe under ZTS. */
+static zend_string *guard_cli_user(void)
+{
+    uid_t uid = geteuid();
+    struct passwd pwbuf, *pw = NULL;
+    char pwstr[4096];
+
+    if (getpwuid_r(uid, &pwbuf, pwstr, sizeof(pwstr), &pw) == 0 &&
+        pw != NULL && pw->pw_name && pw->pw_name[0] != '\0') {
+
+        const char *sudo_user = getenv("SUDO_USER");
+        if (sudo_user && sudo_user[0] != '\0' &&
+            strcmp(sudo_user, pw->pw_name) != 0) {
+            char buf[512];
+            int n = snprintf(buf, sizeof(buf), "%s(sudo:%s)",
+                             pw->pw_name, sudo_user);
+            return zend_string_init(buf, n > 0 ? (size_t)n : 0, 0);
+        }
+        return zend_string_init(pw->pw_name, strlen(pw->pw_name), 0);
+    }
+
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "uid:%lu", (unsigned long)uid);
+    return zend_string_init(buf, n > 0 ? (size_t)n : 0, 0);
+}
+
+/* Entry-point script for a CLI invocation.
+ *   php /var/www/cron/job.php  -> "/var/www/cron/job.php"
+ *   php -r '...'               -> "Command line code" (or similar)
+ *   php -a                      -> "Standard input code"
+ * Returns a zend_string the caller owns, or NULL if nothing is set. */
+static zend_string *guard_cli_script(void)
+{
+    /* Primary: what CLI SAPI is actually executing. */
+    if (SG(request_info).path_translated &&
+        SG(request_info).path_translated[0] != '\0') {
+        const char *s = SG(request_info).path_translated;
+        return zend_string_init(s, strlen(s), 0);
+    }
+
+    /* Fallback: $_SERVER['SCRIPT_FILENAME'] when _SERVER is materialized. */
+    zend_string *sf = get_server_var("SCRIPT_FILENAME");
+    if (sf && ZSTR_LEN(sf) > 0) {
+        return zend_string_copy(sf);
+    }
+
+    /* Last resort: argv[0] (covers shebang wrappers, etc.). */
+    if (SG(request_info).argv &&
+        SG(request_info).argv[0] &&
+        SG(request_info).argv[0][0] != '\0') {
+        const char *s = SG(request_info).argv[0];
+        return zend_string_init(s, strlen(s), 0);
+    }
+
+    return NULL;
+}
+
+/* Best-effort parent process name (Linux only).  Useful to distinguish
+ * cron / shell / sudo / supervisord / php-fpm-triggered CLI. */
+static zend_string *guard_cli_parent(void)
+{
+#ifdef __linux__
+    pid_t ppid = getppid();
+    char path[64];
+    int pn = snprintf(path, sizeof(path), "/proc/%ld/comm", (long)ppid);
+    if (pn <= 0 || (size_t)pn >= sizeof(path)) {
+        return NULL;
+    }
+
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return NULL;
+    }
+
+    char buf[128];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (n == 0) {
+        return NULL;
+    }
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' ||
+                     buf[n - 1] == ' ')) {
+        n--;
+    }
+    if (n == 0) {
+        return NULL;
+    }
+    return zend_string_init(buf, n, 0);
+#else
+    return NULL;
+#endif
+}
+
+/* Append `[cli:user=…,script=…,parent=…]` to a smart_str.
+ * No-op when not running under a CLI SAPI.  The caller escapes the
+ * resulting string, so `=` `,` `:` `[` `]` pass through untouched. */
+static void guard_append_cli_context(smart_str *out)
+{
+    if (!guard_is_cli_sapi()) {
+        return;
+    }
+
+    zend_string *user   = guard_cli_user();
+    zend_string *script = guard_cli_script();
+    zend_string *parent = guard_cli_parent();
+
+    if (!user && !script && !parent) {
+        return;
+    }
+
+    smart_str_appendl(out, "[cli:", sizeof("[cli:") - 1);
+
+    int first = 1;
+    if (user) {
+        smart_str_appendl(out, "user=", sizeof("user=") - 1);
+        smart_str_append(out, user);
+        first = 0;
+    }
+    if (script) {
+        if (!first) smart_str_appendc(out, ',');
+        smart_str_appendl(out, "script=", sizeof("script=") - 1);
+        smart_str_append(out, script);
+        first = 0;
+    }
+    if (parent) {
+        if (!first) smart_str_appendc(out, ',');
+        smart_str_appendl(out, "parent=", sizeof("parent=") - 1);
+        smart_str_append(out, parent);
+    }
+    smart_str_appendc(out, ']');
+
+    if (user)   zend_string_release(user);
+    if (script) zend_string_release(script);
+    if (parent) zend_string_release(parent);
+}
+
 static void guard_write_log(
     const char *path,
     const char *action,
@@ -2177,8 +2326,20 @@ static void guard_write_log(
                                             rule_str ? strlen(rule_str) : 0);
 
     smart_str bt = {0};
-    if (GUARD_G(backtrace) && action_str && strcmp(action_str, "BLOCK") == 0) {
-        guard_format_backtrace(&bt);
+    if (GUARD_G(backtrace)) {
+        /* Frame list keeps its historic semantics: only on BLOCK. */
+        if (action_str && strcmp(action_str, "BLOCK") == 0) {
+            guard_format_backtrace(&bt);
+        }
+        /* For CLI, always append `[cli:user=…,script=…,parent=…]`
+         * so a console invocation is not just a bare `func@file:line`
+         * (or an empty column for LOG/ALLOW). */
+        if (guard_is_cli_sapi()) {
+            if (bt.s && ZSTR_LEN(bt.s) > 0) {
+                smart_str_appendl(&bt, " >> ", 4);
+            }
+            guard_append_cli_context(&bt);
+        }
         smart_str_0(&bt);
         if (bt.s) {
             zend_string *bt_esc = guard_escape(ZSTR_VAL(bt.s), ZSTR_LEN(bt.s));

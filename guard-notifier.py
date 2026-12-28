@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""php-guard-wecom-notifier — routing + dedup + rate-limit + drop logging."""
+"""php-guard-wecom-notifier — routing + dedup + rate-limit + drop logging + source label."""
 import os, sys, json, time, queue, signal, threading, subprocess
 import urllib.request, urllib.error
+import socket
 from dataclasses import dataclass
 import re
 from urllib.parse import urlsplit
+
+# Hardcoded origin label ("src: ...") shown in every notice.  When left
+# empty the source is resolved automatically — see resolve_source() below.
+SOURCE_LABEL     = os.environ.get("NOTIFIER_SOURCE_LABEL", "").strip()
 
 WECOM_URL_BLOCK  = os.environ.get("WECOM_URL_BLOCK", "")
 WECOM_URL_ALLOW  = os.environ.get("WECOM_URL_ALLOW", "")
@@ -140,8 +145,60 @@ _MD_SPECIALS = str.maketrans({
 def md_escape(s: str) -> str:
     return s.translate(_MD_SPECIALS) if s else ""
 
+# ---------------------------------------------------------------------------
+# Source identification — where did the events in this notice come from?
+#
+# guard.c logs REMOTE_ADDR / HTTP_HOST from $_SERVER; when PHP runs from the
+# command line both are absent and the log line carries "-", so a
+# CLI-originated event used to carry no origin information at all.  The
+# source label is resolved by checking candidates in this order (first
+# non-empty wins):
+#
+#   1. NOTIFIER_SOURCE_LABEL  hardcoded override in the notifier config;
+#                             when defined it wins over every probe below
+#   2. source server name     socket.gethostname() of the machine running
+#                             the notifier (the log tailer runs on the
+#                             source server, so this names the origin box)
+#   3. main server DNS        socket.getfqdn() when the machine has a FQDN
+#   4. server defined host    HTTP_HOST as logged for the event
+#   5. server defined ip      REMOTE_ADDR as logged for the event
+#   6. literal "unknown"      never expected; keeps messages well-formed
+#
+# Whatever reaches the markdown message is md_escape()d by the caller:
+# HTTP_HOST is client-controlled, and the label itself may contain
+# markdown metacharacters.
+# ---------------------------------------------------------------------------
+def _machine_names():
+    name = fqdn = ""
+    try:
+        name = (socket.gethostname() or "").strip()
+    except Exception:
+        pass
+    try:
+        fqdn = (socket.getfqdn() or "").strip()
+    except Exception:
+        pass
+    return name, fqdn
+
+_HOSTNAME, _FQDN = _machine_names()
+
+def resolve_source(e=None) -> str:
+    if SOURCE_LABEL:
+        return SOURCE_LABEL
+    if _HOSTNAME:
+        return _HOSTNAME
+    if _FQDN:
+        return _FQDN
+    if e is not None:
+        if e.host and e.host != "-":
+            return e.host
+        if e.ip and e.ip != "-":
+            return e.ip
+    return "unknown"
+
 def format_batch(events):
-    lines = [f"**phpguard** — {sum(c for _, c in events)} events"]
+    src = md_escape(resolve_source(events[0][0] if events else None)) or "unknown"
+    lines = [f"**phpguard** — {sum(c for _, c in events)} events — src: {src}"]
     for e, cnt in events:
         icon = {"BLOCK": "🛑", "ALLOW": "✅", "LOG": "📝"}.get(e.action, "•")
         # every field interpolated into the message must be
