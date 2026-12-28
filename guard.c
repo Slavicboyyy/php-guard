@@ -190,8 +190,7 @@ static int            whitelist_cap   = 0;
 static atomic_int atomic_store_explicit(&guard_need_headers, 0, memory_order_relaxed);   /* any header / user_agent condition */
 static atomic_int atomic_store_explicit(&guard_need_bt_file, 0, memory_order_relaxed);   /* any backtrace_file condition      */
 
-#define GUARD_MAX_RULE_TOKENS 16
-#define GUARD_MAX_PATTERN_TOKENS 64
+#define GUARD_MAX_RULE_TOKENS 32
 
 typedef struct {
     int *indices;
@@ -1569,7 +1568,6 @@ static void guard_load_file(const char *path,
     ssize_t nread;
     int lineno = 0;
     char *tokens[GUARD_MAX_RULE_TOKENS];
-    char *tokens[GUARD_MAX_PATTERN_TOKENS];
 
     while ((nread = getline(&line, &linecap, fp)) != -1) {
         lineno++;
@@ -1581,8 +1579,8 @@ static void guard_load_file(const char *path,
         /* A bare word with no separator is not a rule (historic
          * behaviour: no <TAB|space> separator -> skipped). */
         if (strpbrk(line, " \t") == NULL) continue;
-        
-        int nt = guard_tokenize_rule(line, tokens, GUARD_MAX_PATTERN_TOKENS);
+
+        int nt = guard_tokenize_rule(line, tokens, GUARD_MAX_RULE_TOKENS);
         if (nt > GUARD_MAX_RULE_TOKENS) {
             php_error_docref(NULL, E_WARNING,
                 "guard: line %d of %s has %d tokens (conditions capped at %d); "
