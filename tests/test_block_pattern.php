@@ -15,8 +15,12 @@ if ($rules_path === '' || $rules_path === false) {
     exit(2);
 }
 
+/* Allowed-case commands are real, silent POSIX utilities ("true",
+ * "false"): when the hook lets a call through it really executes, and a
+ * fictional name would make the shell print "sh: 1: X: not found" into
+ * the CI log.  Blocked-case names never reach the shell. */
 file_put_contents($rules_path, "exec\techo-blocked\nsystem\t.*\n");
-file_put_contents($whitelist_path, "exec\techo-allowed\n");
+file_put_contents($whitelist_path, "exec\t^true$\n");
 
 guard_reload();
 $passed = 0; $failed = 0;
@@ -31,12 +35,12 @@ try { exec("echo-blocked"); } catch (Throwable $e) { $thrown = true; }
 check('exec("echo-blocked") is blocked by pattern rule', $thrown);
 
 $thrown = false;
-try { exec("echo-allowed"); } catch (Throwable $e) { $thrown = true; }
-check('exec("echo-allowed") is allowed by whitelist', !$thrown);
+try { exec("true"); } catch (Throwable $e) { $thrown = true; }
+check('exec("true") is allowed by whitelist', !$thrown);
 
 $thrown = false;
-try { exec("echo-other"); } catch (Throwable $e) { $thrown = true; }
-check('exec("echo-other") is allowed (no matching rule)', !$thrown);
+try { exec("false"); } catch (Throwable $e) { $thrown = true; }
+check('exec("false") is allowed (no matching rule)', !$thrown);
 
 $thrown = false;
 try { system("echo system-blocked"); } catch (Throwable $e) { $thrown = true; }

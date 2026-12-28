@@ -24,7 +24,7 @@ function check(string $desc, bool $ok) {
     else     { echo "FAIL: $desc\n"; $failed++; }
 }
 
-exec("backtrace-probe");
+exec("true backtrace-probe");   /* real binary: allowed call runs silently */
 
 $log = @file_get_contents($log_path);
 check('LOG line was written', is_string($log) && strlen($log) > 0);
@@ -56,7 +56,7 @@ if ($ext_path !== false && file_exists($ext_path)) {
         '-d', 'guard.mode=log',
         '-d', 'guard.rules_file=',
         '-d', 'guard.log_file=' . $child_log,
-        '-r', 'exec("backtrace-probe-child");',
+        '-r', 'exec("true backtrace-probe-child");',
     );
     $cmd_str = '';
     foreach ($cmd_argv as $a) {

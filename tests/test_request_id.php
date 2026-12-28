@@ -24,8 +24,8 @@ function check(string $desc, bool $ok) {
     else     { echo "FAIL: $desc\n"; $failed++; }
 }
 
-exec("rid-probe-a");
-exec("rid-probe-b");
+exec("true rid-a");   /* real binary: silent */
+exec("true rid-b");   /* real binary: silent */
 
 $log = @file_get_contents($log_path);
 $rids = array();

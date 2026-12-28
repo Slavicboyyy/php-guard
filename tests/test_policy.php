@@ -218,6 +218,10 @@ foreach ($cases as $case) {
     );
 
 
+    /* Child gets a writable log path: the default /var/log/... is not
+     * writable on CI runners, which spammed "cannot open log file"
+     * warnings for every hooked call. */
+    $child_log = sys_get_temp_dir() . '/guard-policy-child-' . getmypid() . '.log';
     $child_argv = array(
         $php_bin,
         '-d', 'extension=' . $ext_path,
@@ -227,6 +231,7 @@ foreach ($cases as $case) {
         '-d', 'guard.policy_owner=' . $owner,
         '-d', 'guard.policy_group=' . $group,
         '-d', 'guard.rules_file=',
+        '-d', 'guard.log_file=' . $child_log,
             __FILE__
     );
 

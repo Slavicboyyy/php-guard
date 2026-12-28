@@ -51,7 +51,7 @@ function run_child($ext_path, $channel, $log_path)
         '-d', 'guard.rules_file=',
         '-d', 'guard.log_channel=' . $channel,
         '-d', 'guard.log_file=' . $log_path,
-        '-r', 'exec("channel-probe");',
+        '-r', 'exec("true channel-probe");',
     );
     $cmd_str = '';
     foreach ($cmd_argv as $a) {

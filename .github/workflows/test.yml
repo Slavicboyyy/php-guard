@@ -368,6 +368,9 @@ jobs:
           : > /tmp/php-guard-rules-mail.txt
           : > /tmp/php-guard-whitelist-mail.txt
 
+          # sendmail_path=/bin/true: the allowed mail() calls really
+          # execute, and the default /usr/sbin/sendmail is absent on
+          # runners — /bin/true keeps them silent.
           run_with_gdb "mail hooks" \
             php $EXT -d guard.mode=block_pattern \
                 $OWN \
@@ -375,6 +378,7 @@ jobs:
                 -d guard.rules_file=/tmp/php-guard-rules-mail.txt \
                 -d guard.whitelist_file=/tmp/php-guard-whitelist-mail.txt \
                 -d guard.log_file=/tmp/php-guard-mail.log \
+                -d sendmail_path=/bin/true \
                 tests/test_mail_hooks.php
           RC_MAIL=$?
 

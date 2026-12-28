@@ -28,8 +28,10 @@ if (!guard_reload()) {
     exit(1);
 }
 
+/* "true"/"echo" really execute when allowed — fictional names would
+ * add "sh: 1: X: not found" noise to the CI log. */
 $thrown = false;
-try { exec("anything"); }
+try { exec("true"); }
 catch (Throwable $e) { $thrown = true; }
 check("After reload with empty rules (empty_rules_action=allow), exec() is allowed",
       !$thrown);
@@ -39,7 +41,7 @@ file_put_contents($rules_path, "exec\t.*\n");
 guard_reload();
 
 $thrown = false;
-try { exec("anything"); }
+try { exec("anything-at-all"); }
 catch (Throwable $e) { $thrown = true; }
 check("After reload, new \".*\" rule blocks exec()", $thrown);
 

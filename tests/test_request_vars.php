@@ -70,7 +70,7 @@ check('referer captured as the trailing field',
 /* LOG-mode / ALLOW lines must not carry the vars field: flip to a
  * non-blocked call under the same INI. */
 /* system() has no rule here, so it is allowed and logged as LOG. */
-try { system("echo allowed-probe"); } catch (Throwable $e) { }
+try { system("true allowed-probe"); } catch (Throwable $e) { }
 $log2 = @file_get_contents($log_path);
 $line2 = '';
 foreach (explode("\n", (string)$log2) as $l) {

@@ -21,8 +21,10 @@ if ($rules_path === '' || $rules_path === false) {
     exit(2);
 }
 
+/* Allowed-case commands run for real: "true" exists and is silent,
+ * while a fictional name would add "sh: 1: X: not found" noise. */
 file_put_contents($rules_path,
-    "exec\t^convert\t\taction=log\n" .
+    "exec\t^true\t\taction=log\n" .
     "exec\t^rm\n" .
     "system\t.*\taction=log\n");
 file_put_contents($whitelist_path, "");
@@ -38,11 +40,11 @@ function check(string $desc, bool $ok) {
 
 /* 1. action=log rule matches: allowed, and the log names the rule. */
 $thrown = false;
-try { exec("convert --img 1.png"); } catch (Throwable $e) { $thrown = true; }
+try { exec("true --img 1.png"); } catch (Throwable $e) { $thrown = true; }
 check('exec() matching an action=log rule is allowed', !$thrown);
 $log = file_get_contents($log_path);
 check('allowed call logs the action=log rule text',
-      strpos($log, "| LOG\t^convert") !== false);
+      strpos($log, "| LOG\t^true") !== false);
 
 /* 2. A blocking rule matching the same call still blocks (order-safe). */
 $thrown = false;
@@ -53,7 +55,7 @@ check('blocking rule still blocks (action=log never shadows it)', $thrown);
  *    blocking rule for the same function still applies (already shown by
  *    case 2); conversely calls that only hit action=log pass through. */
 $thrown = false;
-try { system("echo totally-benign"); } catch (Throwable $e) { $thrown = true; }
+try { system("true totally-benign"); } catch (Throwable $e) { $thrown = true; }
 check('system() with only an action=log rule matching is allowed', !$thrown);
 $log2 = file_get_contents($log_path);
 check('call is logged with the action=log rule text',

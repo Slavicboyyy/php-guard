@@ -26,7 +26,7 @@ function check(string $desc, bool $ok) {
 }
 
 /* 1. First write goes to the log file. */
-exec("rotation-before");
+exec("true rotation-before");   /* real binary: silent */
 $first = @file_get_contents($log_path);
 check('first write lands in the log file',
       strpos((string)$first, 'rotation-before') !== false);
@@ -40,7 +40,7 @@ sleep(2);
 
 /* 3. Next write must go to the NEW file (in-place fd would keep writing
  *    into the renamed one). */
-exec("rotation-after");
+exec("true rotation-after");    /* real binary: silent */
 
 $old = @file_get_contents($rotated);
 $new = @file_get_contents($log_path);

@@ -11,6 +11,9 @@
 //   -d guard.allow_runtime_reload=1
 //   -d guard.log_file=<temp>
 //   -d guard.policy_owner=<uid of the test user> (same for group)
+// Recommended on hosts without a real MTA (keeps the allowed calls
+// silent):
+//   -d sendmail_path=/bin/true
 
 $rules_path     = ini_get('guard.rules_file');
 $whitelist_path = ini_get('guard.whitelist_file');
