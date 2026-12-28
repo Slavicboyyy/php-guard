@@ -47,7 +47,10 @@ if ($maps !== false &&
 if ($ext_path !== false && file_exists($ext_path)) {
     $child_log = $log_path . '.child';
     @unlink($child_log);
-    $cmd = array(
+    /* PHP < 7.4: proc_open() requires a string command (the argv-array
+     * form is 7.4+).  Quote every argument and join — works on 7.0
+     * through 8.x. */
+    $cmd_argv = array(
         $php_bin,
         '-d', 'extension=' . $ext_path,
         '-d', 'guard.mode=log',
@@ -55,9 +58,13 @@ if ($ext_path !== false && file_exists($ext_path)) {
         '-d', 'guard.log_file=' . $child_log,
         '-r', 'exec("backtrace-probe-child");',
     );
+    $cmd_str = '';
+    foreach ($cmd_argv as $a) {
+        $cmd_str .= escapeshellarg($a) . ' ';
+    }
     $spec = array(1 => array('file', $child_log . '.out', 'w'),
                   2 => array('file', $child_log . '.out', 'w'));
-    $proc = proc_open($cmd, $spec, $pipes);
+    $proc = proc_open($cmd_str, $spec, $pipes);
     if (is_resource($proc)) {
         proc_close($proc);
         $child = @file_get_contents($child_log);

@@ -41,7 +41,10 @@ function check(string $desc, bool $ok) {
 
 function run_child($ext_path, $channel, $log_path)
 {
-    $cmd = array(
+    /* PHP < 7.4: proc_open() requires a string command (the argv-array
+     * form is 7.4+).  Quote every argument and join — works on 7.0
+     * through 8.x. */
+    $cmd_argv = array(
         PHP_BINARY,
         '-d', 'extension=' . $ext_path,
         '-d', 'guard.mode=log',
@@ -50,9 +53,13 @@ function run_child($ext_path, $channel, $log_path)
         '-d', 'guard.log_file=' . $log_path,
         '-r', 'exec("channel-probe");',
     );
+    $cmd_str = '';
+    foreach ($cmd_argv as $a) {
+        $cmd_str .= escapeshellarg($a) . ' ';
+    }
     $spec = array(1 => array('file', $log_path . '.out', 'w'),
                   2 => array('file', $log_path . '.out', 'w'));
-    $proc = proc_open($cmd, $spec, $pipes);
+    $proc = proc_open($cmd_str, $spec, $pipes);
     if (is_resource($proc)) {
         proc_close($proc);
         return true;

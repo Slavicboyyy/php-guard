@@ -63,7 +63,9 @@ fclose($srv);
 
 $log_file = $root . '/guard.log';
 
-$cmd = array(
+/* PHP < 7.4: proc_open() requires a string command (the argv-array form
+ * is 7.4+).  Quote every argument and join — works on 7.0 through 8.x. */
+$cmd_argv = array(
     $php_bin,
     '-d', 'extension=' . $ext_path,
     '-d', 'guard.mode=log',
@@ -76,9 +78,13 @@ $cmd = array(
     '-S', '127.0.0.1:' . $port,
     '-t', $docroot,
 );
+$cmd_str = '';
+foreach ($cmd_argv as $a) {
+    $cmd_str .= escapeshellarg($a) . ' ';
+}
 $spec = array(1 => array('file', $root . '/server.out', 'w'),
               2 => array('file', $root . '/server.err', 'w'));
-$proc = proc_open($cmd, $spec, $pipes);
+$proc = proc_open($cmd_str, $spec, $pipes);
 if (!is_resource($proc)) {
     fwrite(STDERR, "test: cannot spawn built-in server\n");
     exit(2);
