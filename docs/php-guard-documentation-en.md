@@ -435,6 +435,7 @@ Configuration (environment variables, see `notifier.env.example`):
 | `RATE_LIMIT_PER_MIN` | `18` | Max messages per minute; WeCom errcode `45009` additionally sleeps 60 s |
 | `MAX_CONTENT` | `3800` | Max message size (bytes) |
 | `NOTIFIER_SOURCE_LABEL` | empty | Hardcoded `src: …` origin label; when empty it is resolved automatically (hostname → FQDN → `HTTP_HOST` → `REMOTE_ADDR`) |
+| `NOTIFIER_LANG` | `en` | Message language for the notifier's own output (`--check`/`--test`, error messages) and the static labels inside WeCom notices: `en` (default), `zh` (中文), `pl` (polski). Overridden by the `--lang` CLI flag. Event data (function names, URLs, rules, actions) is never translated |
 | `NOTIFIER_EXFIL_GUARD` | `1` | Exfil guard on: redact secret-looking values (`password=`, `token=`, `api_key=`, … → `***`) and strip URI query strings |
 | `NOTIFIER_INCLUDE_ARGS` | `0` | Include `args:` in notices (omitted while the exfil guard is on) |
 | `NOTIFIER_INCLUDE_BACKTRACE` | `0` | Include `bt:` in notices |
@@ -510,6 +511,7 @@ The notifier script itself has two operator-facing modes (plus the default daemo
 | `--test` | send one test message to **every configured webhook URL** (`WECOM_URL_BLOCK`, plus `WECOM_URL_ALLOW`/`WECOM_URL_LOG` when set) and report per-URL `errcode` — verifies the configured URLs work before you enable the service | `0` when all sends answered `errcode=0`; `1` when the configuration is invalid (nothing is sent) or any send failed |
 | `--check` | validate the configuration and print a report — no network, nothing sent | `0` when configured; `1` when not configured / invalid |
 | `--env-file FILE` | load the configuration from `FILE` instead of `notifier.env` next to the script | — |
+| `--lang LANG` | message language for output and notice labels: `en` / `zh` / `pl` (overrides `NOTIFIER_LANG`) | — |
 
 ```bash
 sudo python3 /etc/php-guard/8.6/guard-notifier.py --check   # offline config validation
