@@ -1,11 +1,93 @@
 #!/usr/bin/env python3
-"""php-guard-wecom-notifier — routing + dedup + rate-limit + drop logging + source label."""
-import os, sys, json, time, queue, signal, threading, subprocess
+"""php-guard-wecom-notifier — routing + dedup + rate-limit + drop logging + source label.
+
+Modes:
+  (no arguments)  run the daemon: tail PHPGUARD_LOG and forward events to
+                  the configured WeCom webhooks (what the systemd service runs)
+  --check         validate the configuration and print a report — no network,
+                  no message sent; exit 0 = configured, 1 = not configured
+  --test          send one test message to every configured webhook URL and
+                  report per-URL results; exit 0 only when all sends succeed
+  --env-file F    load the configuration from F (default: notifier.env next to
+                  this script — /etc/php-guard/<ver>/notifier.env when
+                  installed by install-notifier.sh)
+
+When run as a script, the configuration file is loaded into the environment
+before any variable below is read; file values win over inherited variables,
+so a manual run sees exactly what the systemd service (EnvironmentFile=)
+would see.  Configuration errors exit with code 2 — the unit sets
+RestartPreventExitStatus=2, so an unconfigured service reports the problem
+once and stays stopped instead of restart-looping.
+"""
+import argparse, os, sys, json, time, queue, signal, threading, subprocess
 import urllib.request, urllib.error
 import socket
 from dataclasses import dataclass
 import re
 from urllib.parse import urlsplit
+
+# ---------------------------------------------------------------------------
+# Configuration file loading (see module docstring)
+# ---------------------------------------------------------------------------
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+SCRIPT_PATH = os.path.abspath(__file__)
+DEFAULT_ENV_FILE = os.path.join(SCRIPT_DIR, "notifier.env")
+
+def load_env_file(path: str) -> int:
+    """Load KEY=VALUE pairs from a systemd EnvironmentFile-style config into
+    os.environ.  Blank lines and '#' comments are skipped, simple matching
+    single/double quotes around values are stripped.  Values from the file
+    override inherited variables.  Returns the number of keys loaded (0 when
+    the file is missing)."""
+    if not path or not os.path.isfile(path):
+        return 0
+    loaded = 0
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line[0] in "#;":
+                continue
+            if "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            key, val = key.strip(), val.strip()
+            if not key:
+                continue
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            os.environ[key] = val
+            loaded += 1
+    return loaded
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        prog="guard-notifier.py",
+        description="php-guard WeCom webhook notifier — tails the guard log "
+                    "and forwards BLOCK/ALLOW/LOG events to WeCom webhooks.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--run", action="store_true",
+                      help="run the notifier daemon (default)")
+    mode.add_argument("--check", action="store_true",
+                      help="validate the configuration and print a report "
+                           "(no network); exit 0 = configured, 1 = not")
+    mode.add_argument("--test", action="store_true",
+                      help="send one test message to every configured "
+                           "webhook URL; exit 0 only when all succeed")
+    parser.add_argument("--env-file", metavar="FILE", default=None,
+                        help="configuration file to load "
+                             f"(default: {DEFAULT_ENV_FILE})")
+    args = parser.parse_args(argv)
+    args.mode = "check" if args.check else ("test" if args.test else "run")
+    return args
+
+_ARGS = None
+_ENV_FILE = DEFAULT_ENV_FILE
+_ENV_KEYS_LOADED = 0
+if __name__ == "__main__":
+    _ARGS = parse_args(sys.argv[1:])
+    if _ARGS.env_file:
+        _ENV_FILE = _ARGS.env_file
+    _ENV_KEYS_LOADED = load_env_file(_ENV_FILE)
 
 # Hardcoded origin label ("src: ...") shown in every notice.  When left
 # empty the source is resolved automatically — see resolve_source() below.
@@ -57,26 +139,62 @@ def safe_uri(uri: str) -> str:
         return p.path or "/"
     return (p.path or "/") + "?" + redact_secrets(p.query)
 
-def validate_webhook_url(name: str, url: str) -> None:
+# The shipped sample config uses webhook URLs like
+#   https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=YOUR_BLOCK_KEY
+# Any "YOUR_" marker means the placeholder was never replaced: the notifier
+# treats that URL as NOT configured and refuses to run against it.
+PLACEHOLDER_MARK = "YOUR_"
+
+def validate_webhook_url(name: str, url: str):
+    """Return an error message for an invalid webhook URL, None when OK."""
     if not url:
-        return
+        return None
     p = urlsplit(url)
     if p.scheme != "https" or p.username or p.password:
-        raise SystemExit(
-            f"FATAL: {name} must be an https URL without credentials"
-        )
+        return f"{name} must be an https URL without credentials"
     if p.hostname not in ALLOWED_WEBHOOK_HOSTS:
-        raise SystemExit(
-            f"FATAL: {name} host {p.hostname!r} is not in "
-            f"NOTIFIER_ALLOWED_WEBHOOK_HOSTS"
-        )
+        return (f"{name} host {p.hostname!r} is not in "
+                "NOTIFIER_ALLOWED_WEBHOOK_HOSTS")
+    return None
 
-validate_webhook_url("WECOM_URL_BLOCK", WECOM_URL_BLOCK)
-validate_webhook_url("WECOM_URL_ALLOW", WECOM_URL_ALLOW)
-validate_webhook_url("WECOM_URL_LOG", WECOM_URL_LOG)
+def config_errors() -> list:
+    """All configuration problems as human-readable messages (empty = OK).
+    Used by the daemon (fatal), --check (report) and --test (refuse to send)."""
+    errs = []
+    if not WECOM_URL_BLOCK.strip():
+        errs.append("WECOM_URL_BLOCK is not set (required)")
+    for name, url in (("WECOM_URL_BLOCK", WECOM_URL_BLOCK),
+                      ("WECOM_URL_ALLOW", WECOM_URL_ALLOW),
+                      ("WECOM_URL_LOG", WECOM_URL_LOG)):
+        if not url:
+            continue
+        if PLACEHOLDER_MARK in url:
+            errs.append(
+                f"{name} still contains the sample placeholder "
+                "(…key=YOUR_…_KEY) — put your own webhook URL in the config")
+        verr = validate_webhook_url(name, url)
+        if verr:
+            errs.append(verr)
+    return errs
 
-if not WECOM_URL_BLOCK:
-    print("FATAL: WECOM_URL_BLOCK not set", file=sys.stderr); sys.exit(2)
+def fatal_config(errs) -> None:
+    """Print configuration errors and exit.  Exit code 2 is special for the
+    systemd unit: RestartPreventExitStatus=2 stops the Restart=always loop,
+    so an unconfigured service reports the problem to the journal once and
+    stays stopped until an operator fixes the configuration."""
+    for e in errs:
+        print(f"FATAL: {e}", file=sys.stderr)
+    print(f"FATAL: notifier is not configured — edit {_ENV_FILE}, then "
+          f"check with 'python3 {SCRIPT_PATH} --check' and test the webhooks "
+          f"with 'python3 {SCRIPT_PATH} --test'", file=sys.stderr)
+    sys.exit(2)
+
+# The PHP version directory this installed copy lives in (/etc/php-guard/
+# <ver>/ when installed by install-notifier.sh), used for the service-name
+# hints printed by --check / --test; "<version>" for a non-installed copy.
+_DIR_VER = os.path.basename(SCRIPT_DIR)
+PHP_MM = _DIR_VER if re.fullmatch(r"\d+\.\d+", _DIR_VER) else "<version>"
+SERVICE_NAME = f"php{PHP_MM}-guard-notifier"
 
 @dataclass
 class Event:
@@ -277,6 +395,10 @@ def dedup_key(e: Event):
     return (e.func, e.ip, md_escape(e.rule), e.action)
 
 def main():
+    errs = config_errors()
+    if errs:
+        fatal_config(errs)
+
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT,  lambda *_: stop.set())
@@ -330,5 +452,92 @@ def main():
         else:
             batch[key] = [e, 1]
 
+def run_check() -> int:
+    """--check: offline configuration report (no network, nothing sent).
+    Exit 0 = ready to run, 1 = not configured / invalid.  This is also the
+    pre-enable check for the operator: run it after editing notifier.env."""
+    print("php-guard WeCom notifier — configuration check")
+    if os.path.isfile(_ENV_FILE):
+        print(f"  config file  : {_ENV_FILE} "
+              f"({_ENV_KEYS_LOADED} variable(s) loaded)")
+    else:
+        print(f"  config file  : {_ENV_FILE} — not found "
+              "(using the process environment)")
+    for name, url in (("WECOM_URL_BLOCK", WECOM_URL_BLOCK),
+                      ("WECOM_URL_ALLOW", WECOM_URL_ALLOW),
+                      ("WECOM_URL_LOG", WECOM_URL_LOG)):
+        if not url:
+            req = " (required)" if name == "WECOM_URL_BLOCK" else " (optional)"
+            print(f"  {name}: not set{req}")
+        elif PLACEHOLDER_MARK in url:
+            print(f"  {name}: sample placeholder — needs your own webhook URL")
+        else:
+            host = urlsplit(url).hostname or "?"
+            print(f"  {name}: configured → https://{host}/…")
+    log_note = ("" if os.path.isfile(LOG_FILE)
+                else " — does not exist yet (tail -F waits for it)")
+    print(f"  PHPGUARD_LOG : {LOG_FILE}{log_note}")
+    errs = config_errors()
+    if errs:
+        print("\n✗ configuration is NOT ready:")
+        for e in errs:
+            print(f"    {e}")
+        print("\nEdit the config file, then re-run:")
+        print(f"  python3 {SCRIPT_PATH} --check")
+        print(f"The service stays stopped while unconfigured — the unit "
+              f"({SERVICE_NAME}) uses RestartPreventExitStatus=2, so it "
+              "does not restart-loop.")
+        return 1
+    print("\n✓ configuration OK — next steps:")
+    print(f"  test the webhooks  : python3 {SCRIPT_PATH} --test")
+    print(f"  enable the service : systemctl enable --now {SERVICE_NAME}")
+    return 0
+
+def run_test() -> int:
+    """--test: send one test message to every configured webhook URL so the
+    operator can verify the configured URLs work before enabling the
+    service.  Exit 0 only when every configured URL answered errcode=0.
+    Refuses to send (exit 1, no traffic) while the configuration is invalid."""
+    errs = config_errors()
+    if errs:
+        for e in errs:
+            print(f"[test] configuration problem: {e}", file=sys.stderr)
+        print("[test] fix the configuration first — run "
+              f"'python3 {SCRIPT_PATH} --check'", file=sys.stderr)
+        return 1
+    targets = [(n, u) for n, u in (("WECOM_URL_BLOCK", WECOM_URL_BLOCK),
+                                   ("WECOM_URL_ALLOW", WECOM_URL_ALLOW),
+                                   ("WECOM_URL_LOG", WECOM_URL_LOG)) if u]
+    src = md_escape(resolve_source())
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    print(f"[test] sending one test message to {len(targets)} configured "
+          f"webhook(s) (config: {_ENV_FILE})")
+    all_ok = True
+    for name, url in targets:
+        host = urlsplit(url).hostname or "?"
+        content = "\n".join([
+            f"**phpguard** — 🔔 test notice — {name}",
+            f"> src: `{src}`",
+            f"> sent: `{stamp}`",
+            f"> config: `{md_escape(_ENV_FILE)}`",
+            "> If you can read this message, this webhook URL works.",
+        ])
+        print(f"[test] {name} → https://{host}/… : ", end="", flush=True)
+        ok = send_wecom(url, truncate(content, MAX_CONTENT))
+        print("OK (errcode=0)" if ok else "FAILED (details above)")
+        all_ok = all_ok and ok
+    if all_ok:
+        print("[test] all configured webhooks answered errcode=0 — "
+              "enable the service with:")
+        print(f"  systemctl enable --now {SERVICE_NAME}")
+        return 0
+    print("[test] at least one webhook failed — check the URL/key and "
+          "NOTIFIER_ALLOWED_WEBHOOK_HOSTS, then re-run --test")
+    return 1
+
 if __name__ == "__main__":
+    if _ARGS.mode == "check":
+        sys.exit(run_check())
+    if _ARGS.mode == "test":
+        sys.exit(run_test())
     main()

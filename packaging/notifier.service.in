@@ -1,0 +1,35 @@
+# php@PHP_VER@-guard WeCom notifier systemd unit.
+#
+# NOT shipped into /etc/systemd/system by the package and never enabled
+# automatically: install-notifier.sh copies this file (already rendered for
+# PHP @PHP_VER@) to /etc/systemd/system/php@PHP_VER@-guard-notifier.service
+# and leaves it DISABLED.  To activate it after configuring
+# /etc/php-guard/@PHP_VER@/notifier.env:
+#
+#   systemctl enable --now php@PHP_VER@-guard-notifier
+
+[Unit]
+Description=php@PHP_VER@-guard WeCom Webhook Notifier
+Documentation=https://github.com/wieslawgolec/php-guard#readme
+After=network.target
+
+[Service]
+Type=simple
+# The '-' prefix tolerates a missing file; the notifier itself refuses to
+# run (exit code 2) while the configuration is missing or still contains
+# the sample placeholder (…key=YOUR_…_KEY).  Together with
+# RestartPreventExitStatus=2 below this prevents a start/exit restart loop
+# on an unconfigured system: the problem is reported to the journal once
+# (journalctl -u php@PHP_VER@-guard-notifier) and the unit stays stopped.
+EnvironmentFile=-/etc/php-guard/@PHP_VER@/notifier.env
+ExecStart=/usr/bin/python3 /etc/php-guard/@PHP_VER@/guard-notifier.py
+Restart=always
+RestartSec=5
+# Exit code 2 = configuration error (notifier not configured / invalid
+# webhook URL): do not restart.
+RestartPreventExitStatus=2
+User=root
+Group=root
+
+[Install]
+WantedBy=multi-user.target
