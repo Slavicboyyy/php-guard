@@ -82,7 +82,7 @@ if [[ ! -f "$PHP_CONFIG" || ! -x "$PHP_CONFIG" || ! -f "$PHPIZE" || ! -x "$PHPIZ
   exit 1
 fi
 
-if ! php_config_ver="$("$PHP_CONFIG" --version)"; then
+if ! php_config_ver="$($PHP_CONFIG --version)"; then
   printf 'Error: php-config --version failed\n' >&2
   exit 1
 fi
@@ -97,7 +97,7 @@ if [[ ${BASH_REMATCH[1]} != "$PHP_VER" ]]; then
   exit 1
 fi
 
-EXT_DIR="$("$PHP_CONFIG" --extension-dir)"
+EXT_DIR="$($PHP_CONFIG --extension-dir)"
 EXT_DIR_NAME="$(basename "$EXT_DIR")"
 
 mkdir -p build pkg
@@ -145,6 +145,37 @@ awk -v php_ver="$PHP_VER" '{
   print
 }' packaging/fail2ban-filter.conf > "$PKG_DIR/etc/fail2ban/filter.d/php${PHP_VER}-guard.conf"
 
+# ---------------------------------------------------------------------------
+# Optional WeCom notifier — shipped as raw material only, NOT installed by
+# default.  Plain `apt install php${PHP_VER}-guard` places nothing
+# notifier-related into /etc and enables no service.  The material lives
+# under /usr/share/php-guard/${PHP_VER}/ and the operator opts in by running
+# install-notifier.sh, which copies the script + a sample config into
+# /etc/php-guard/${PHP_VER}/ and the systemd unit (DISABLED) into
+# /etc/systemd/system/, then prints the test/enable/start/stop commands.
+# ---------------------------------------------------------------------------
+NOTIFIER_SHARE="$PKG_DIR/usr/share/php-guard/${PHP_VER}"
+mkdir -p "$NOTIFIER_SHARE"
+
+cp guard-notifier.py "$NOTIFIER_SHARE/guard-notifier.py"
+chmod 0755 "$NOTIFIER_SHARE/guard-notifier.py"
+
+awk -v php_ver="$PHP_VER" '{
+  gsub(/@PHP_VER@/, php_ver)
+  print
+}' notifier.env.example > "$NOTIFIER_SHARE/notifier.env.example"
+
+awk -v php_ver="$PHP_VER" '{
+  gsub(/@PHP_VER@/, php_ver)
+  print
+}' packaging/notifier.service.in > "$NOTIFIER_SHARE/php${PHP_VER}-guard-notifier.service"
+
+awk -v php_ver="$PHP_VER" '{
+  gsub(/@PHP_VER@/, php_ver)
+  print
+}' packaging/install-notifier.sh > "$NOTIFIER_SHARE/install-notifier.sh"
+chmod 0755 "$NOTIFIER_SHARE/install-notifier.sh"
+
 awk -v php_ver="$PHP_VER" -v deb_version="$DEB_VERSION" -v arch="$ARCH" '{
   gsub(/@PHP_VER@/, php_ver)
   gsub(/@DEB_VERSION@/, deb_version)
@@ -160,6 +191,33 @@ if [ "\$1" = "configure" ]; then
     for sapi in \$SAPIS; do
         phpenmod -v ${PHP_VER} -s "\$sapi" ${EXT_NAME}
     done
+
+    # ---- optional WeCom notifier --------------------------------------
+    # Not installed by default.  When the operator installed it earlier
+    # (install-notifier.sh), keep the script and the unit in sync with this
+    # package version; the operator's notifier.env is never touched.  A
+    # fresh install only gets a hint pointing at the installer.
+    if [ -f "/etc/php-guard/${PHP_VER}/guard-notifier.py" ] && [ -f "/usr/share/php-guard/${PHP_VER}/guard-notifier.py" ]; then
+        install -m 0755 "/usr/share/php-guard/${PHP_VER}/guard-notifier.py" "/etc/php-guard/${PHP_VER}/guard-notifier.py"
+        if [ -f "/usr/share/php-guard/${PHP_VER}/php${PHP_VER}-guard-notifier.service" ]; then
+            install -m 0644 "/usr/share/php-guard/${PHP_VER}/php${PHP_VER}-guard-notifier.service" "/etc/systemd/system/php${PHP_VER}-guard-notifier.service"
+        fi
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            # pick up the refreshed script only if the service is running
+            systemctl try-restart php${PHP_VER}-guard-notifier.service >/dev/null 2>&1 || true
+        fi
+    else
+        cat <<HINT
+php-guard: the optional WeCom (WeChat Work) notifier is not installed.
+To install it (notifier script + sample /etc/php-guard/${PHP_VER}/notifier.env
++ a DISABLED systemd service php${PHP_VER}-guard-notifier.service), run:
+
+    sudo /usr/share/php-guard/${PHP_VER}/install-notifier.sh
+
+It prints the test and enable/start/stop commands on success.
+HINT
+    fi
 fi
 EOF
 

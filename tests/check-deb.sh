@@ -50,8 +50,14 @@ ini_rel="etc/php/${ver}/mods-available/guard.ini"
 rules_rel="etc/php-guard/${ver}/rules.conf"
 rot_rel="etc/logrotate.d/php${ver}-guard"
 f2b_rel="etc/fail2ban/filter.d/php${ver}-guard.conf"
+share_rel="usr/share/php-guard/${ver}"
+npy_rel="${share_rel}/guard-notifier.py"
+env_rel="${share_rel}/notifier.env.example"
+svc_rel="${share_rel}/php${ver}-guard-notifier.service"
+inst_rel="${share_rel}/install-notifier.sh"
 
-for rel in "$so_rel" "$ini_rel" "$rules_rel" "$rot_rel" "$f2b_rel"; do
+for rel in "$so_rel" "$ini_rel" "$rules_rel" "$rot_rel" "$f2b_rel" \
+           "$npy_rel" "$env_rel" "$svc_rel" "$inst_rel"; do
   [[ -f "${tmpdir}/${rel}" && -s "${tmpdir}/${rel}" ]] || fail "Missing or empty payload file: $rel"
 done
 [[ "${so_matches[0]}" == "${tmpdir}/${so_rel}" ]] || fail "guard.so at unexpected path: ${so_matches[0]#"${tmpdir}/"}"
@@ -63,6 +69,54 @@ grep -q "php${ver}-guard" "${tmpdir}/${f2b_rel}" \
 grep -q "@PHP_VER@" "${tmpdir}/${f2b_rel}" \
   && fail "raw @PHP_VER@ left in ${f2b_rel}"
 
+# ---------------------------------------------------------------------------
+# Optional WeCom notifier: raw material only, under /usr/share/php-guard/.
+# Nothing notifier-related may ship in /etc and no unit may ship under
+# /etc/systemd/system — the operator installs those (unit disabled) via
+# install-notifier.sh after the package is installed.
+# ---------------------------------------------------------------------------
+[[ -x "${tmpdir}/${inst_rel}" ]] || fail "install-notifier.sh not executable in payload"
+[[ -x "${tmpdir}/${npy_rel}" ]] || fail "guard-notifier.py not executable in payload"
+[[ -e "${tmpdir}/etc/php-guard/${ver}/guard-notifier.py" ]] \
+  && fail "notifier script must not ship in /etc/php-guard/${ver} (opt-in only)"
+[[ -e "${tmpdir}/etc/php-guard/${ver}/notifier.env" ]] \
+  && fail "notifier.env must not ship in /etc/php-guard/${ver} (opt-in only)"
+[[ -e "${tmpdir}/etc/systemd/system" ]] \
+  && fail "no systemd units may ship under /etc/systemd/system (created by install-notifier.sh)"
+
+# systemd unit: rendered for this PHP version, disabled-by-default design
+# (no restart loop on an unconfigured config).
+grep -q "EnvironmentFile=-/etc/php-guard/${ver}/notifier.env" "${tmpdir}/${svc_rel}" \
+  || fail "unit EnvironmentFile not version-substituted (${svc_rel})"
+grep -q "ExecStart=/usr/bin/python3 /etc/php-guard/${ver}/guard-notifier.py" "${tmpdir}/${svc_rel}" \
+  || fail "unit ExecStart not version-substituted (${svc_rel})"
+grep -q "RestartPreventExitStatus=2" "${tmpdir}/${svc_rel}" \
+  || fail "unit missing RestartPreventExitStatus=2 (${svc_rel})"
+grep -q "@PHP_VER@" "${tmpdir}/${svc_rel}" \
+  && fail "raw @PHP_VER@ left in ${svc_rel}"
+
+# sample config: per-version log path substituted, no raw placeholder
+grep -q "/var/log/php${ver}-guard.log" "${tmpdir}/${env_rel}" \
+  || fail "sample config PHPGUARD_LOG not version-substituted (${env_rel})"
+grep -q "@PHP_VER@" "${tmpdir}/${env_rel}" \
+  && fail "raw @PHP_VER@ left in ${env_rel}"
+
+if command -v sh >/dev/null 2>&1; then
+  sh -n "${tmpdir}/${inst_rel}" || fail "install-notifier.sh has shell syntax errors"
+fi
+if command -v python3 >/dev/null 2>&1; then
+  python3 -m py_compile "${tmpdir}/${npy_rel}" || fail "shipped guard-notifier.py does not compile"
+fi
+if command -v systemd-analyze >/dev/null 2>&1; then
+  # systemd-analyze verify tolerates the (intentionally absent) notifier.env
+  # target because the unit uses the '-' EnvironmentFile prefix.
+  if ! out="$(systemd-analyze verify "${tmpdir}/${svc_rel}" 2>&1)"; then
+    printf '%s\n' "$out" >&2
+    fail "systemd unit failed verification (${svc_rel})"
+  fi
+fi
+
 printf 'OK: %s %s (%s) Depends=%s\n' "$pkg" "$pkg_ver" "$arch" "$deps"
 printf 'PHP=%s ABI=%s\n' "$php_full" "$abi"
 printf 'Files: %s, %s, %s, %s, %s\n' "$so_rel" "$ini_rel" "$rules_rel" "$rot_rel" "$f2b_rel"
+printf 'Notifier (opt-in material): %s, %s, %s, %s\n' "$npy_rel" "$env_rel" "$svc_rel" "$inst_rel"
