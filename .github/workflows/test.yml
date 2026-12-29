@@ -617,6 +617,59 @@ jobs:
           [ "$rc" -eq 0 ] || { echo "::error::--check (good) exit=$rc, want 0"; cat /tmp/chk-good.out; exit 1; }
           grep -q "configuration OK" /tmp/chk-good.out
 
+          # PHPGUARD_LOG accepts comma-separated entries and wildcards:
+          # --check lists every resolved file, including wildcard matches
+          mkdir -p /tmp/notifier-logs/users
+          : > /tmp/notifier-logs/main.log
+          : > /tmp/notifier-logs/users/alice.log
+          : > /tmp/notifier-logs/users/bob.log
+          cat > /tmp/notifier-multi.env <<'ENV'
+          WECOM_URL_BLOCK="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=ci-dummy-123"
+          PHPGUARD_LOG=/tmp/notifier-logs/main.log,/tmp/notifier-logs/users/*.log
+          ENV
+          set +e
+          python3 guard-notifier.py --check --env-file /tmp/notifier-multi.env > /tmp/chk-multi.out 2>&1
+          rc=$?
+          set -e
+          [ "$rc" -eq 0 ] || { echo "::error::--check (multi-log) exit=$rc, want 0"; cat /tmp/chk-multi.out; exit 1; }
+          grep -q "/tmp/notifier-logs/main.log" /tmp/chk-multi.out
+          grep -q "/tmp/notifier-logs/users/alice.log" /tmp/chk-multi.out
+          grep -q "/tmp/notifier-logs/users/bob.log" /tmp/chk-multi.out
+
+          # a wildcard matching nothing still passes --check (files may
+          # appear later; the reader rescans every 30 s)
+          cat > /tmp/notifier-nomatch.env <<'ENV'
+          WECOM_URL_BLOCK="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=ci-dummy-123"
+          PHPGUARD_LOG=/tmp/notifier-logs/none/*.log
+          ENV
+          set +e
+          python3 guard-notifier.py --check --env-file /tmp/notifier-nomatch.env > /tmp/chk-nomatch.out 2>&1
+          rc=$?
+          set -e
+          [ "$rc" -eq 0 ] || { echo "::error::--check (no wildcard match) exit=$rc, want 0"; cat /tmp/chk-nomatch.out; exit 1; }
+          grep -q "no files match" /tmp/chk-nomatch.out
+
+          # daemon with multiple tails: starts cleanly, exits 0 on SIGTERM,
+          # and a BLOCK line appended to a wildcard-matched log reaches the
+          # send path (which fails offline — that is the expected signal)
+          cat > /tmp/notifier-wildtail.env <<'ENV'
+          WECOM_URL_BLOCK="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=ci-dummy-123"
+          PHPGUARD_LOG=/tmp/notifier-logs/users/*.log
+          BATCH_WINDOW=0.5
+          ENV
+          python3 guard-notifier.py --env-file /tmp/notifier-wildtail.env > /tmp/daemon-wild.out 2>&1 &
+          dpid=$!
+          sleep 2
+          printf '[2026-12-29T00:00:01.000Z] | 124 | rid2 | 1.2.3.5 | h | / | GET | ua | eval | x | /y.php:1 | BLOCK\trule2\tbt\t\t\n' >> /tmp/notifier-logs/users/bob.log
+          sleep 3
+          kill -TERM "$dpid" 2>/dev/null || true
+          wait "$dpid"; drc=$?
+          [ "$drc" -eq 0 ] || { echo "::error::daemon multi-tail rc=$drc, want 0"; cat /tmp/daemon-wild.out; exit 1; }
+          if grep -q "Traceback" /tmp/daemon-wild.out; then
+            echo "::error::traceback in multi-tail daemon run"; cat /tmp/daemon-wild.out; exit 1
+          fi
+          grep -q "\[wecom\]" /tmp/daemon-wild.out || { echo "::error::wildcard-tailed BLOCK line did not reach the send path"; cat /tmp/daemon-wild.out; exit 1; }
+
           # daemon without configuration exits 2 — the code the unit's
           # RestartPreventExitStatus=2 uses to stop the restart loop
           set +e
@@ -713,7 +766,7 @@ jobs:
           echo "# operator edit" | sudo tee -a "/etc/php-guard/${PHP_VER}/notifier.env" >/dev/null
           sudo "/usr/share/php-guard/${PHP_VER}/install-notifier.sh" | tee /tmp/reinstall.out
           grep -q "kept existing config" /tmp/reinstall.out
-          grep -q "# operator edit" "/etc/php-guard/${PHP_VER}/notifier.env"
+          sudo grep -q "# operator edit" "/etc/php-guard/${PHP_VER}/notifier.env"
 
           # remove: stops/disables, removes unit + script, KEEPS the config
           sudo "/usr/share/php-guard/${PHP_VER}/install-notifier.sh" remove | tee /tmp/remove.out
@@ -723,7 +776,7 @@ jobs:
           if [ -e "/etc/php-guard/${PHP_VER}/guard-notifier.py" ]; then
             echo "::error::notifier script still present after remove"; exit 1
           fi
-          grep -q "# operator edit" "/etc/php-guard/${PHP_VER}/notifier.env"
+          sudo grep -q "# operator edit" "/etc/php-guard/${PHP_VER}/notifier.env"
           grep -q "kept configuration" /tmp/remove.out
 
           # cleanup
