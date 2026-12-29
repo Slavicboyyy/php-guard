@@ -562,3 +562,171 @@ jobs:
 
           print(f"OK: {total_records} leak record(s), none from guard_")
           PY
+
+  notifier:
+    name: WeCom notifier (modes, unit verify, installer e2e)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Notifier script — syntax and offline mode checks
+        run: |
+          set -euo pipefail
+          python3 -m py_compile guard-notifier.py
+
+          # --check without any configuration: exit 1, reports WECOM_URL_BLOCK
+          set +e
+          python3 guard-notifier.py --check > /tmp/chk-none.out 2>&1
+          rc=$?
+          set -e
+          [ "$rc" -eq 1 ] || { echo "::error::--check (no config) exit=$rc, want 1"; cat /tmp/chk-none.out; exit 1; }
+          grep -q "WECOM_URL_BLOCK" /tmp/chk-none.out
+
+          # --check with the shipped sample: placeholder URL → still exit 1
+          set +e
+          python3 guard-notifier.py --check --env-file notifier.env.example > /tmp/chk-sample.out 2>&1
+          rc=$?
+          set -e
+          [ "$rc" -eq 1 ] || { echo "::error::--check (sample) exit=$rc, want 1"; cat /tmp/chk-sample.out; exit 1; }
+          grep -q "placeholder" /tmp/chk-sample.out
+
+          # --test with the sample must refuse BEFORE any network traffic
+          set +e
+          timeout 30 python3 guard-notifier.py --test --env-file notifier.env.example > /tmp/tst-sample.out 2>&1
+          rc=$?
+          set -e
+          [ "$rc" -eq 1 ] || { echo "::error::--test (sample) exit=$rc, want 1"; cat /tmp/tst-sample.out; exit 1; }
+          if grep -q "errcode=" /tmp/tst-sample.out; then
+            echo "::error::--test tried to send with an unconfigured URL"
+            cat /tmp/tst-sample.out
+            exit 1
+          fi
+
+          # well-formed config (dummy key, allowed host, quoted value,
+          # comment) passes --check offline
+          cat > /tmp/notifier-good.env <<'ENV'
+          # comment line
+          WECOM_URL_BLOCK="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=ci-dummy-123"
+          PHPGUARD_LOG=/tmp/php-guard-ci-notifier.log
+          ENV
+          set +e
+          python3 guard-notifier.py --check --env-file /tmp/notifier-good.env > /tmp/chk-good.out 2>&1
+          rc=$?
+          set -e
+          [ "$rc" -eq 0 ] || { echo "::error::--check (good) exit=$rc, want 0"; cat /tmp/chk-good.out; exit 1; }
+          grep -q "configuration OK" /tmp/chk-good.out
+
+          # daemon without configuration exits 2 — the code the unit's
+          # RestartPreventExitStatus=2 uses to stop the restart loop
+          set +e
+          python3 guard-notifier.py > /tmp/daemon-none.out 2>&1
+          rc=$?
+          set -e
+          [ "$rc" -eq 2 ] || { echo "::error::daemon (no config) exit=$rc, want 2"; cat /tmp/daemon-none.out; exit 1; }
+          grep -q "not configured" /tmp/daemon-none.out
+
+          # daemon with the sample placeholder also exits 2
+          set +e
+          python3 guard-notifier.py --env-file notifier.env.example > /tmp/daemon-sample.out 2>&1
+          rc=$?
+          set -e
+          [ "$rc" -eq 2 ] || { echo "::error::daemon (sample) exit=$rc, want 2"; cat /tmp/daemon-sample.out; exit 1; }
+          echo "OK: notifier script modes behave as documented"
+
+      - name: Package payload — render notifier files and verify the unit
+        run: |
+          set -euo pipefail
+          PHP_VER=8.6
+          stage="usr/share/php-guard/${PHP_VER}"
+          mkdir -p "$stage"
+          cp guard-notifier.py "$stage/guard-notifier.py"
+          chmod 0755 "$stage/guard-notifier.py"
+          awk -v php_ver="$PHP_VER" '{ gsub(/@PHP_VER@/, php_ver); print }' \
+            notifier.env.example > "$stage/notifier.env.example"
+          awk -v php_ver="$PHP_VER" '{ gsub(/@PHP_VER@/, php_ver); print }' \
+            packaging/notifier.service.in > "$stage/php${PHP_VER}-guard-notifier.service"
+          awk -v php_ver="$PHP_VER" '{ gsub(/@PHP_VER@/, php_ver); print }' \
+            packaging/install-notifier.sh > "$stage/install-notifier.sh"
+          chmod 0755 "$stage/install-notifier.sh"
+
+          for f in "$stage"/*; do
+            if grep -q "@PHP_VER@" "$f"; then
+              echo "::error::raw @PHP_VER@ left in $f"
+              exit 1
+            fi
+          done
+
+          grep -q "EnvironmentFile=-/etc/php-guard/${PHP_VER}/notifier.env" \
+            "$stage/php${PHP_VER}-guard-notifier.service"
+          grep -q "ExecStart=/usr/bin/python3 /etc/php-guard/${PHP_VER}/guard-notifier.py" \
+            "$stage/php${PHP_VER}-guard-notifier.service"
+          grep -q "RestartPreventExitStatus=2" \
+            "$stage/php${PHP_VER}-guard-notifier.service"
+          grep -q "/var/log/php${PHP_VER}-guard.log" \
+            "$stage/notifier.env.example"
+
+          sh -n "$stage/install-notifier.sh"
+
+          # systemd unit syntax check (verify tolerates the missing
+          # EnvironmentFile target because the unit uses the '-' prefix)
+          systemd-analyze verify "$stage/php${PHP_VER}-guard-notifier.service"
+          echo "OK: rendered notifier payload verified"
+
+      - name: Installer end-to-end — disabled unit, no restart loop, remove
+        run: |
+          set -euo pipefail
+          PHP_VER=8.6
+          UNIT="php${PHP_VER}-guard-notifier.service"
+
+          sudo mkdir -p "/usr/share/php-guard/${PHP_VER}"
+          sudo cp usr/share/php-guard/${PHP_VER}/* "/usr/share/php-guard/${PHP_VER}/"
+          sudo chmod 0755 "/usr/share/php-guard/${PHP_VER}/install-notifier.sh" \
+                          "/usr/share/php-guard/${PHP_VER}/guard-notifier.py"
+
+          sudo "/usr/share/php-guard/${PHP_VER}/install-notifier.sh" | tee /tmp/install.out
+          grep -q "installed successfully" /tmp/install.out
+          test -x "/etc/php-guard/${PHP_VER}/guard-notifier.py"
+          test -f "/etc/php-guard/${PHP_VER}/notifier.env"
+          [ "$(stat -c %a "/etc/php-guard/${PHP_VER}/notifier.env")" = "600" ]
+          test -f "/etc/systemd/system/${UNIT}"
+
+          # the unit is installed DISABLED
+          state="$(systemctl is-enabled "$UNIT" 2>/dev/null || true)"
+          [ "$state" = "disabled" ] || { echo "::error::unit is-enabled='$state', want 'disabled'"; exit 1; }
+
+          # starting the UNCONFIGURED service must not restart-loop: the
+          # notifier exits 2 and RestartPreventExitStatus=2 stops the restart
+          sudo systemctl start "$UNIT"
+          sleep 12          # > RestartSec=5 — a restart loop would show here
+          nrest="$(systemctl show -p NRestarts --value "$UNIT")"
+          if [ "$nrest" != "0" ]; then
+            echo "::error::restart loop detected: NRestarts=$nrest"
+            sudo journalctl -u "$UNIT" --no-pager | tail -30
+            exit 1
+          fi
+          act="$(systemctl is-active "$UNIT" || true)"
+          [ "$act" != "active" ] || { echo "::error::service active while unconfigured"; exit 1; }
+          sudo journalctl -u "$UNIT" --no-pager | grep -q "not configured"
+
+          # re-install keeps the operator configuration
+          echo "# operator edit" | sudo tee -a "/etc/php-guard/${PHP_VER}/notifier.env" >/dev/null
+          sudo "/usr/share/php-guard/${PHP_VER}/install-notifier.sh" | tee /tmp/reinstall.out
+          grep -q "kept existing config" /tmp/reinstall.out
+          grep -q "# operator edit" "/etc/php-guard/${PHP_VER}/notifier.env"
+
+          # remove: stops/disables, removes unit + script, KEEPS the config
+          sudo "/usr/share/php-guard/${PHP_VER}/install-notifier.sh" remove | tee /tmp/remove.out
+          if [ -e "/etc/systemd/system/${UNIT}" ]; then
+            echo "::error::unit still present after remove"; exit 1
+          fi
+          if [ -e "/etc/php-guard/${PHP_VER}/guard-notifier.py" ]; then
+            echo "::error::notifier script still present after remove"; exit 1
+          fi
+          grep -q "# operator edit" "/etc/php-guard/${PHP_VER}/notifier.env"
+          grep -q "kept configuration" /tmp/remove.out
+
+          # cleanup
+          sudo rm -rf "/etc/php-guard/${PHP_VER}" "/usr/share/php-guard/${PHP_VER}"
+          sudo rmdir /usr/share/php-guard 2>/dev/null || true
+          echo "OK: installer e2e passed"
