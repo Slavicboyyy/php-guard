@@ -3,7 +3,7 @@
 All notable changes to php-guard are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [Unreleased 0.0.3-alpha]
 
 ### Fixed
 
@@ -78,6 +78,10 @@ All notable changes to php-guard are documented here. Format follows
   `RestartPreventExitStatus=2`: starting the service before it is
   configured reports the problem to the journal once and stays stopped
   instead of restart-looping every 5 seconds.
+- **Polish and Chinese documentation updated to match the English doc**
+  for all changes in this release (hooks, log format, syslog/fail2ban,
+  notifier systemd service, multi-log `PHPGUARD_LOG`, request_id,
+  design notes).
 - `mail()` and `mb_send_mail()` are hooked like the other dangerous
   functions (the 5th parameter is the sendmail argument-injection vector
   and the receiver of the `putenv()`/`LD_PRELOAD` chain; `mb_send_mail`
