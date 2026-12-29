@@ -430,6 +430,7 @@ fail2ban 本身不是软件包依赖：只有在你启用 jail 时过滤器才�
 | `RATE_LIMIT_PER_MIN` | `18` | 每分钟最大消息数；WeCom errcode `45009` 额外休眠 60 秒 |
 | `MAX_CONTENT` | `3800` | 消息最大大小（字节） |
 | `NOTIFIER_SOURCE_LABEL` | 空 | 硬编码的 `src: …` 来源标签；为空时自动解析（主机名 → FQDN → `HTTP_HOST` → `REMOTE_ADDR`） |
+| `NOTIFIER_LANG` | `en` | 通知器自身输出（`--check`/`--test`、错误消息）及 WeCom 通知内静态标签的消息语言：`en`（默认）、`zh`（中文）、`pl`（波兰语）。可被 `--lang` 命令行参数覆盖。事件数据（函数名、URL、规则、动作）永不翻译 |
 | `NOTIFIER_EXFIL_GUARD` | `1` | 开启 exfil guard：脱敏形似机密的值（`password=`、`token=`、`api_key=` 等 → `***`）并剥离 URI 查询串 |
 | `NOTIFIER_INCLUDE_ARGS` | `0` | 通知中包含 `args:`（exfil guard 开启时默认省略） |
 | `NOTIFIER_INCLUDE_BACKTRACE` | `0` | 通知中包含 `bt:` |
@@ -502,6 +503,7 @@ WantedBy=multi-user.target
 | `--test` | 向**每个已配置的 webhook URL**（`WECOM_URL_BLOCK`，以及设置时的 `WECOM_URL_ALLOW`/`WECOM_URL_LOG`）发送一条测试消息并按 URL 报告 `errcode` — 在启用服务之前验证已配置的 URL 可用 | 所有发送都返回 `errcode=0` 时为 `0`；配置无效（不发送任何东西）或任一发送失败时为 `1` |
 | `--check` | 校验配置并打印报告 — 无网络、不发送任何东西 | 已配置时为 `0`；未配置/无效时为 `1` |
 | `--env-file FILE` | 从 `FILE` 加载配置，而不是脚本旁边的 `notifier.env` | — |
+| `--lang LANG` | 输出与通知标签的消息语言：`en` / `zh` / `pl`（覆盖 `NOTIFIER_LANG`） | — |
 
 ```bash
 sudo python3 /etc/php-guard/8.6/guard-notifier.py --check   # 离线校验配置
