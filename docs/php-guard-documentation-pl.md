@@ -419,7 +419,7 @@ Zobacz `guard-notifier.py` i `notifier.env.example`. Notifier to osobny proces, 
 Konfiguracja (zmienne środowiskowe, patrz `notifier.env.example`):
 
 | Zmienna | Domyślnie | Znaczenie |
-|---------|-----------|------------|
+|---------|-----------|-----------|
 | `WECOM_URL_BLOCK` | — (wymagane) | Webhook dla zdarzeń BLOCK |
 | `WECOM_URL_ALLOW` | puste | Webhook dla zdarzeń ALLOW |
 | `WECOM_URL_LOG` | puste | Webhook dla zdarzeń LOG |
