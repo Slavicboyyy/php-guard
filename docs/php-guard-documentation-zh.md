@@ -134,7 +134,7 @@ sudo chmod 0755 /etc/php-guard/8.6/policy.d
 - 示例 `rules.conf`，安装到 `/etc/php-guard/<版本>/rules.conf`
 - 默认 `whitelist.conf`，安装到 `/etc/php-guard/<版本>/whitelist.conf`（无激活条目 — fail-closed）
 - logrotate 配置片段，安装到 `/etc/logrotate.d/php<版本>-guard`（每日轮转，保留 14 份，压缩；如运行 PHP-FPM 请取消 `postrotate` 钩子的注释）
-- fail2ban 过滤器，安装到 `/etc/fail2ban/filter.d/php<版本>-guard.conf`（按版本安装，如同 logrotate 片段；可用于封禁产生 BLOCK 事件的主机 — 参见“syslog 通道与 fail2ban”）
+- fail2ban 过滤器，安装到 `/etc/fail2ban/filter.d/php<版本>-guard.conf`（按版本安装，如同 logrotate 片段；可用于封禁产生 BLOCK 事件的主机 — 参见"syslog 通道与 fail2ban"）
 - postinst 通过 `phpenmod` 为所有 SAPI 启用模块
 - prerm 通过 `phpdismod` 禁用模块
 
@@ -190,7 +190,7 @@ guard.log_channel=file
 - `guard.policy_owner` / `guard.policy_group` → `root`
 - `guard.mode` → `log`
 - `guard.backtrace` → `0`（BLOCK 行上的帧列表）
-- `guard.backtrace_log` → `0`（每条被记录行上的帧列表 — `mode=log` 部署的“狩猎模式”）
+- `guard.backtrace_log` → `0`（每条被记录行上的帧列表 — `mode=log` 部署的"狩猎模式"）
 - `guard.empty_rules_action` → `block`
 - `guard.allow_runtime_reload` → `0`（禁用）
 - `guard.max_log_lines_per_request` → `1000`
@@ -599,7 +599,7 @@ php-guard 拦截一个**固定的**内部函数列表和 `eval()`。它记录每
    php_admin_value[disable_functions] = exec,system,shell_exec,passthru,proc_open,popen,pcntl_exec,dl,putenv
    ```
 
-   `disable_functions` 在解释器级别先于 guard hook 运行。如果函数被禁用，hook 永不触发 — 这正是“永远不可用”函数所需的。`block_pattern` 是不适合的机制：正则规则太弱，无法强制“永不”。
+   `disable_functions` 在解释器级别先于 guard hook 运行。如果函数被禁用，hook 永不触发 — 这正是"永远不可用"函数所需的。`block_pattern` 是不适合的机制：正则规则太弱，无法强制"永不"。
 
 3. **仅在 `block_all` 不可用时使用 `block_pattern`** — 通常是共享应用目录，其中应用合法调用某些 `exec()`（如 PDF 渲染器）。此时将 `block_pattern` 视为启发式，并告知操作员它是最佳努力。
 
@@ -661,7 +661,7 @@ Webhook 通知器负责其自身的内容转义（如果转发原始日志行）
 
 php-guard 钩住固定列表的内部函数和 `eval()`。以下已知执行汇**未**被钩住：
 
-- `error_log()` — 以消息类型 1 调用时可用于 `LD_PRELOAD` 风格攻击（参见上文 “`putenv` / `LD_PRELOAD` 链”）。它太常用于普通诊断，不适合放入可阻断的钩子列表；可用 `guard.error_log_hook=1` 启用仅日志可见性。
+- `error_log()` — 以消息类型 1 调用时可用于 `LD_PRELOAD` 风格攻击（参见上文 "`putenv` / `LD_PRELOAD` 链"）。它太常用于普通诊断，不适合放入可阻断的钩子列表；可用 `guard.error_log_hook=1` 启用仅日志可见性。
 - `imap_open()` — CVE-2018-19518 风格的 RCE，通过构造的邮箱字符串。加载 `imap` 扩展时发出启动警告。
 - `FFI::cdef()` — 仅在 `php.ini` 中 `ffi.enable=true` 时可用于 web 请求。默认 `preload` 阻止它。当 `ffi.enable` 为 `true` 时扩展发出启动警告。
 - `ReflectionFunction` — 反射 API，本身不是执行汇。只有与其他原语结合才可利用。
