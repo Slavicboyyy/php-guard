@@ -7,7 +7,13 @@ SRC_DIR="$(dirname -- "$SCRIPT_PATH")"
 BUILD_ROOT="${SRC_DIR}/build"
 
 detect_versions() {
-    ls /usr/bin/phpize[0-9]* 2>/dev/null | sed 's|.*/phpize||' | sort -V || true
+    local f v
+    for f in /usr/bin/phpize[0-9]*.[0-9]*; do
+        [ -f "$f" ] && [ -x "$f" ] || continue
+        v=${f#/usr/bin/phpize}
+        [[ $v =~ ^[0-9]+\.[0-9]+$ ]] || continue
+        printf '%s\n' "$v"
+    done | sort -V
 }
 
 build_for() {
