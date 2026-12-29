@@ -71,6 +71,13 @@ All notable changes to php-guard are documented here. Format follows
   automatically. This covers CLI PHP runs by normal users: guard then
   logs to a per-user file the global (root-owned) log misses, and one
   notifier tails all of them. `--check` lists every resolved file.
+- **Notifier message language (en/zh/pl).** The notifier's own output
+  (`--check`/`--test` reports, fatal configuration messages) and the
+  static labels inside WeCom notices can switch between English
+  (default), Chinese (中文) and Polish (polski) via the `NOTIFIER_LANG`
+  config setting or the new `--lang` CLI flag (the flag wins). Event
+  data (function names, URLs, rules, actions) is never translated;
+  unknown language values fall back to English with a warning.
 - **Unconfigured services cannot restart-loop.** Configuration errors
   (missing or still-placeholder `WECOM_URL_BLOCK` — the sample
   `…key=YOUR_…_KEY` counts as not configured — and any invalid webhook

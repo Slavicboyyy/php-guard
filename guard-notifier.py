@@ -12,6 +12,9 @@ Modes:
   --env-file F    load the configuration from F (default: notifier.env next to
                   this script — /etc/php-guard/<ver>/notifier.env when
                   installed by install-notifier.sh)
+  --lang LANG     message language for the notifier's own output and the
+                  labels inside WeCom notices: en (default), zh, pl;
+                  NOTIFIER_LANG in the config is the default, --lang wins
 
 When run as a script, the configuration file is loaded into the environment
 before any variable below is read; file values win over inherited variables,
@@ -26,6 +29,11 @@ each optionally containing shell wildcards (* ? [seq]) — e.g.
 runs by normal users, whose guard log is not the global file the FPM pool
 writes to.  Wildcard entries are re-scanned every 30 s, so log files
 created after startup are picked up automatically.
+
+The message language (the notifier's own output and the static labels
+inside WeCom notices) is selected by --lang (highest priority) or the
+NOTIFIER_LANG config value: "en" (default), "zh" 中文, "pl" polski.
+Event data (function names, URLs, rules, actions) is never translated.
 """
 import argparse, glob, os, sys, json, time, queue, signal, threading, subprocess
 import urllib.request, urllib.error
@@ -84,6 +92,10 @@ def parse_args(argv):
     parser.add_argument("--env-file", metavar="FILE", default=None,
                         help="configuration file to load "
                              f"(default: {DEFAULT_ENV_FILE})")
+    parser.add_argument("--lang", choices=("en", "zh", "pl"), default=None,
+                        help="message language for output and notice labels: "
+                             "en (default), zh (中文), pl (polski); the "
+                             "default comes from NOTIFIER_LANG")
     args = parser.parse_args(argv)
     args.mode = "check" if args.check else ("test" if args.test else "run")
     return args
@@ -96,6 +108,165 @@ if __name__ == "__main__":
     if _ARGS.env_file:
         _ENV_FILE = _ARGS.env_file
     _ENV_KEYS_LOADED = load_env_file(_ENV_FILE)
+
+# ---------------------------------------------------------------------------
+# Message language: --lang > NOTIFIER_LANG (config file / process
+# environment) > "en".  Resolved after the config file is loaded, so
+# NOTIFIER_LANG from notifier.env is visible; unknown values fall back to
+# English with a one-line warning (the --lang flag is validated by
+# argparse).  Event data (function names, URLs, rules, actions) is never
+# translated — only the notifier's own messages and the static labels
+# inside WeCom notices.
+# ---------------------------------------------------------------------------
+LANGS = ("en", "zh", "pl")
+LANG = (os.environ.get("NOTIFIER_LANG", "") or "en").strip().lower()
+if LANG not in LANGS:
+    if LANG:
+        print(f"[notifier] unknown NOTIFIER_LANG '{LANG}' — falling back to 'en'",
+              file=sys.stderr)
+    LANG = "en"
+if _ARGS is not None and getattr(_ARGS, "lang", None):
+    LANG = _ARGS.lang   # explicit --lang wins (argparse validated the value)
+
+# ---------------------------------------------------------------------------
+# Message catalogue.  Keys are resolved through t(); a missing entry falls
+# back to English, then to the key itself.  Placeholders use str.format.
+# ---------------------------------------------------------------------------
+_STRINGS = {
+    "en": {
+        "notice_header": "**phpguard** — {n} events — src: {src}",
+        "src_label": "src",
+        "args_label": "args:",
+        "rule_label": "rule:",
+        "bt_label": "bt:",
+        "at_label": "@",
+        "test_notice": "🔔 test notice",
+        "sent_label": "sent:",
+        "config_label": "config:",
+        "test_ok_line": "If you can read this message, this webhook URL works.",
+        "check_title": "php-guard WeCom notifier — configuration check",
+        "cfg_line_found": "  config file  : {file} ({n} variable(s) loaded)",
+        "cfg_line_missing": "  config file  : {file} — not found (using the process environment)",
+        "not_set": "not set",
+        "required": "(required)",
+        "optional": "(optional)",
+        "placeholder_set": "sample placeholder — needs your own webhook URL",
+        "configured_at": "configured → https://{host}/…",
+        "log_missing": "— does not exist yet (tail -F waits for it)",
+        "tailing": "tailing:",
+        "no_match": "(no files match yet — wildcard entries are re-scanned every {n} s)",
+        "not_ready": "✗ configuration is NOT ready:",
+        "ok_next": "✓ configuration OK — next steps:",
+        "edit_rerun": "Edit the config file, then re-run:",
+        "no_loop_note": "The service stays stopped while unconfigured — the unit ({unit}) uses RestartPreventExitStatus=2, so it does not restart-loop.",
+        "next_test": "test the webhooks  : {cmd}",
+        "next_enable": "enable the service : {cmd}",
+        "err_not_set": "WECOM_URL_BLOCK is not set (required)",
+        "err_placeholder": "{name} still contains the sample placeholder (…key=YOUR_…_KEY) — put your own webhook URL in the config",
+        "err_scheme": "{name} must be an https URL without credentials",
+        "err_host": "{name} host {host} is not in NOTIFIER_ALLOWED_WEBHOOK_HOSTS",
+        "fatal_not_configured": "notifier is not configured — edit {file}, then check with 'python3 {path} --check' and test the webhooks with 'python3 {path} --test'",
+        "test_sending": "[test] sending one test message to {n} configured webhook(s) (config: {file})",
+        "test_cfg_problem": "[test] configuration problem: {e}",
+        "test_fix_first": "[test] fix the configuration first — run 'python3 {path} --check'",
+        "test_all_ok": "[test] all configured webhooks answered errcode=0 — enable the service with:",
+        "test_failed_some": "[test] at least one webhook failed — check the URL/key and NOTIFIER_ALLOWED_WEBHOOK_HOSTS, then re-run --test",
+        "test_failed": "FAILED (details above)",
+        "wecom_rate": "[wecom] rate limit hit — sleeping 60s",
+        "queue_full": "[notifier] queue full — dropped {n} event(s) so far ({path})",
+    },
+    "zh": {
+        "notice_header": "**phpguard** — {n} 个事件 — 来源：{src}",
+        "src_label": "来源",
+        "args_label": "参数:",
+        "rule_label": "规则:",
+        "bt_label": "回溯:",
+        "at_label": "位置",
+        "test_notice": "🔔 测试通知",
+        "sent_label": "发送时间:",
+        "config_label": "配置文件:",
+        "test_ok_line": "如果你能看到这条消息，说明此 webhook URL 工作正常。",
+        "check_title": "php-guard 企业微信通知器 — 配置检查",
+        "cfg_line_found": "  配置文件    : {file}（加载了 {n} 个变量）",
+        "cfg_line_missing": "  配置文件    : {file} — 未找到（使用进程环境变量）",
+        "not_set": "未设置",
+        "required": "（必填）",
+        "optional": "（可选）",
+        "placeholder_set": "示例占位符 — 需要填入你自己的 webhook URL",
+        "configured_at": "已配置 → https://{host}/…",
+        "log_missing": "— 尚不存在（tail -F 会等待它出现）",
+        "tailing": "跟踪:",
+        "no_match": "（暂无匹配文件 — 通配符条目每 {n} 秒重新扫描）",
+        "not_ready": "✗ 配置尚未就绪：",
+        "ok_next": "✓ 配置正确 — 下一步：",
+        "edit_rerun": "编辑配置文件，然后重新运行：",
+        "no_loop_note": "配置完成前服务保持停止 — 单元（{unit}）设置了 RestartPreventExitStatus=2，因此不会重启循环。",
+        "next_test": "测试 webhook   ：{cmd}",
+        "next_enable": "启用服务     ：{cmd}",
+        "err_not_set": "WECOM_URL_BLOCK 未设置（必填）",
+        "err_placeholder": "{name} 仍是示例占位符（…key=YOUR_…_KEY）— 请在配置中填入你自己的 webhook URL",
+        "err_scheme": "{name} 必须是不带凭据的 https URL",
+        "err_host": "{name} 主机 {host} 不在 NOTIFIER_ALLOWED_WEBHOOK_HOSTS 白名单内",
+        "fatal_not_configured": "通知器未配置 — 编辑 {file}，然后用 'python3 {path} --check' 检查配置，并用 'python3 {path} --test' 测试 webhook",
+        "test_sending": "[test] 正在向 {n} 个已配置的 webhook 发送一条测试消息（配置：{file}）",
+        "test_cfg_problem": "[test] 配置问题：{e}",
+        "test_fix_first": "[test] 请先修复配置 — 运行 'python3 {path} --check'",
+        "test_all_ok": "[test] 所有已配置的 webhook 都返回 errcode=0 — 使用以下命令启用服务：",
+        "test_failed_some": "[test] 至少一个 webhook 失败 — 检查 URL/密钥和 NOTIFIER_ALLOWED_WEBHOOK_HOSTS，然后重新运行 --test",
+        "test_failed": "失败（详情见上方）",
+        "wecom_rate": "[wecom] 触发限流 — 休眠 60 秒",
+        "queue_full": "[notifier] 队列已满 — 已丢弃 {n} 个事件（{path}）",
+    },
+    "pl": {
+        "notice_header": "**phpguard** — zdarzeń: {n} — źródło: {src}",
+        "src_label": "źródło",
+        "args_label": "argumenty:",
+        "rule_label": "reguła:",
+        "bt_label": "backtrace:",
+        "at_label": "w",
+        "test_notice": "🔔 wiadomość testowa",
+        "sent_label": "wysłano:",
+        "config_label": "konfiguracja:",
+        "test_ok_line": "Jeśli widzisz tę wiadomość, ten URL webhooka działa.",
+        "check_title": "php-guard WeCom notifier — sprawdzenie konfiguracji",
+        "cfg_line_found": "  plik konfiguracji: {file} (załadowano {n} zmiennych)",
+        "cfg_line_missing": "  plik konfiguracji: {file} — nie znaleziono (używam zmiennych środowiskowych procesu)",
+        "not_set": "nie ustawiona",
+        "required": "(wymagane)",
+        "optional": "(opcjonalne)",
+        "placeholder_set": "przykładowy placeholder — wpisz własny URL webhooka",
+        "configured_at": "skonfigurowane → https://{host}/…",
+        "log_missing": "— jeszcze nie istnieje (tail -F poczeka na niego)",
+        "tailing": "śledzę:",
+        "no_match": "(brak pasujących plików — wpisy z wildcardami są ponownie skanowane co {n} s)",
+        "not_ready": "✗ konfiguracja NIE jest gotowa:",
+        "ok_next": "✓ konfiguracja OK — kolejne kroki:",
+        "edit_rerun": "Popraw plik konfiguracji, a następnie uruchom ponownie:",
+        "no_loop_note": "Usługa pozostaje zatrzymana do skonfigurowania — jednostka ({unit}) ustawia RestartPreventExitStatus=2, więc nie restartuje się w pętli.",
+        "next_test": "test webhooków     : {cmd}",
+        "next_enable": "włącz usługę       : {cmd}",
+        "err_not_set": "WECOM_URL_BLOCK nie jest ustawione (wymagane)",
+        "err_placeholder": "{name} wciąż zawiera placeholder z przykładu (…key=YOUR_…_KEY) — wpisz własny URL webhooka w konfiguracji",
+        "err_scheme": "{name} musi być URL-em https bez poświadczeń",
+        "err_host": "host {host} dla {name} nie jest na liście NOTIFIER_ALLOWED_WEBHOOK_HOSTS",
+        "fatal_not_configured": "notifier nie jest skonfigurowany — popraw {file}, sprawdź przez 'python3 {path} --check' i przetestuj webhooki przez 'python3 {path} --test'",
+        "test_sending": "[test] wysyłam jedną wiadomość testową do {n} skonfigurowanych webhooków (konfiguracja: {file})",
+        "test_cfg_problem": "[test] problem z konfiguracją: {e}",
+        "test_fix_first": "[test] najpierw popraw konfigurację — uruchom 'python3 {path} --check'",
+        "test_all_ok": "[test] wszystkie skonfigurowane webhooki odpowiedziały errcode=0 — włącz usługę przez:",
+        "test_failed_some": "[test] co najmniej jeden webhook zawiódł — sprawdź URL/klucz oraz NOTIFIER_ALLOWED_WEBHOOK_HOSTS, a następnie uruchom ponownie --test",
+        "test_failed": "NIE POWIODŁO SIĘ (szczegóły powyżej)",
+        "wecom_rate": "[wecom] limit zapytań osiągnięty — czekam 60 s",
+        "queue_full": "[notifier] kolejka pełna — porzucone zdarzenia: {n} ({path})",
+    },
+}
+
+def t(key: str, **kw) -> str:
+    """Translate a message key into the selected language (LANG).
+    Falls back to English, then to the key itself; {placeholders} are
+    filled via str.format when keyword arguments are given."""
+    tmpl = _STRINGS.get(LANG, {}).get(key) or _STRINGS["en"].get(key) or key
+    return tmpl.format(**kw) if kw else tmpl
 
 # Hardcoded origin label ("src: ...") shown in every notice.  When left
 # empty the source is resolved automatically — see resolve_source() below.
@@ -159,10 +330,9 @@ def validate_webhook_url(name: str, url: str):
         return None
     p = urlsplit(url)
     if p.scheme != "https" or p.username or p.password:
-        return f"{name} must be an https URL without credentials"
+        return t("err_scheme", name=name)
     if p.hostname not in ALLOWED_WEBHOOK_HOSTS:
-        return (f"{name} host {p.hostname!r} is not in "
-                "NOTIFIER_ALLOWED_WEBHOOK_HOSTS")
+        return t("err_host", name=name, host=p.hostname)
     return None
 
 def config_errors() -> list:
@@ -170,16 +340,14 @@ def config_errors() -> list:
     Used by the daemon (fatal), --check (report) and --test (refuse to send)."""
     errs = []
     if not WECOM_URL_BLOCK.strip():
-        errs.append("WECOM_URL_BLOCK is not set (required)")
+        errs.append(t("err_not_set"))
     for name, url in (("WECOM_URL_BLOCK", WECOM_URL_BLOCK),
                       ("WECOM_URL_ALLOW", WECOM_URL_ALLOW),
                       ("WECOM_URL_LOG", WECOM_URL_LOG)):
         if not url:
             continue
         if PLACEHOLDER_MARK in url:
-            errs.append(
-                f"{name} still contains the sample placeholder "
-                "(…key=YOUR_…_KEY) — put your own webhook URL in the config")
+            errs.append(t("err_placeholder", name=name))
         verr = validate_webhook_url(name, url)
         if verr:
             errs.append(verr)
@@ -192,9 +360,8 @@ def fatal_config(errs) -> None:
     stays stopped until an operator fixes the configuration."""
     for e in errs:
         print(f"FATAL: {e}", file=sys.stderr)
-    print(f"FATAL: notifier is not configured — edit {_ENV_FILE}, then "
-          f"check with 'python3 {SCRIPT_PATH} --check' and test the webhooks "
-          f"with 'python3 {SCRIPT_PATH} --test'", file=sys.stderr)
+    print(f"FATAL: {t('fatal_not_configured', file=_ENV_FILE, path=SCRIPT_PATH)}",
+          file=sys.stderr)
     sys.exit(2)
 
 # The PHP version directory this installed copy lives in (/etc/php-guard/
@@ -322,7 +489,7 @@ def resolve_source(e=None) -> str:
 
 def format_batch(events):
     src = md_escape(resolve_source(events[0][0] if events else None)) or "unknown"
-    lines = [f"**phpguard** — {sum(c for _, c in events)} events — src: {src}"]
+    lines = [t("notice_header", n=sum(c for _, c in events), src=src)]
     for e, cnt in events:
         icon = {"BLOCK": "🛑", "ALLOW": "✅", "LOG": "📝"}.get(e.action, "•")
         # every field interpolated into the message must be
@@ -335,15 +502,15 @@ def format_batch(events):
 
         if (not EXFIL_GUARD) or INCLUDE_ARGS:
             arg = redact_secrets(e.args) if EXFIL_GUARD else e.args
-            lines.append(f"> args: `{md_escape(truncate(arg, ARG_MAX))}`")
+            lines.append(f"> {t('args_label')} `{md_escape(truncate(arg, ARG_MAX))}`")
 
         if md_escape(e.rule):
-            lines.append(f"> rule: `{md_escape(e.rule)[:140]}`")
+            lines.append(f"> {t('rule_label')} `{md_escape(e.rule)[:140]}`")
 
         if (not EXFIL_GUARD) or INCLUDE_BACKTRACE:
             bt = redact_secrets(e.backtrace) if EXFIL_GUARD else e.backtrace
-            lines.append(f"> bt: `{md_escape(truncate(bt, BT_MAX))}`")
-        lines.append(f"> @ `{md_escape(e.file)}:{md_escape(e.line)}` | pid={md_escape(e.pid)} rid={md_escape(e.rid)}")
+            lines.append(f"> {t('bt_label')} `{md_escape(truncate(bt, BT_MAX))}`")
+        lines.append(f"> {t('at_label')} `{md_escape(e.file)}:{md_escape(e.line)}` | pid={md_escape(e.pid)} rid={md_escape(e.rid)}")
     return truncate("\n".join(lines), MAX_CONTENT)
 
 def send_wecom(url: str, content: str) -> bool:
@@ -362,7 +529,7 @@ def send_wecom(url: str, content: str) -> bool:
             print(f"[wecom] errcode={errcode} errmsg={data.get('errmsg')}",
                   file=sys.stderr)
             if errcode == 45009:
-                print("[wecom] rate limit hit — sleeping 60s", file=sys.stderr)
+                print(t("wecom_rate"), file=sys.stderr)
                 time.sleep(60)
             return False
         return True
@@ -419,8 +586,8 @@ def tail_file(path: str, q: queue.Queue, stop: threading.Event,
                     drop_count += 1
                     now = time.time()
                     if now - last_drop_log >= 10.0:  # rate-limit the warning
-                        print(f"[notifier] queue full — dropped {drop_count} "
-                              f"event(s) so far ({path})", file=sys.stderr)
+                        print(t("queue_full", n=drop_count, path=path),
+                              file=sys.stderr)
                         last_drop_log = now
         finally:
             proc.terminate()
@@ -443,15 +610,15 @@ def reader(q: queue.Queue, stop: threading.Event):
             if path not in active:
                 remove = threading.Event()
                 procbox: dict = {}
-                t = threading.Thread(target=tail_file,
-                                     args=(path, q, stop, remove, procbox),
-                                     daemon=True)
-                t.start()
-                active[path] = (t, remove, procbox)
+                t_thread = threading.Thread(target=tail_file,
+                                            args=(path, q, stop, remove, procbox),
+                                            daemon=True)
+                t_thread.start()
+                active[path] = (t_thread, remove, procbox)
         # Prune files that stopped matching (wildcard entries only; literal
         # paths always stay in the expansion).
         for path in [p for p in active if p not in wanted]:
-            t, remove, procbox = active.pop(path)
+            t_thread, remove, procbox = active.pop(path)
             remove.set()
             proc = procbox.get("proc")
             if proc is not None:
@@ -523,48 +690,42 @@ def run_check() -> int:
     """--check: offline configuration report (no network, nothing sent).
     Exit 0 = ready to run, 1 = not configured / invalid.  This is also the
     pre-enable check for the operator: run it after editing notifier.env."""
-    print("php-guard WeCom notifier — configuration check")
+    print(t("check_title"))
     if os.path.isfile(_ENV_FILE):
-        print(f"  config file  : {_ENV_FILE} "
-              f"({_ENV_KEYS_LOADED} variable(s) loaded)")
+        print(t("cfg_line_found", file=_ENV_FILE, n=_ENV_KEYS_LOADED))
     else:
-        print(f"  config file  : {_ENV_FILE} — not found "
-              "(using the process environment)")
+        print(t("cfg_line_missing", file=_ENV_FILE))
     for name, url in (("WECOM_URL_BLOCK", WECOM_URL_BLOCK),
                       ("WECOM_URL_ALLOW", WECOM_URL_ALLOW),
                       ("WECOM_URL_LOG", WECOM_URL_LOG)):
         if not url:
-            req = " (required)" if name == "WECOM_URL_BLOCK" else " (optional)"
-            print(f"  {name}: not set{req}")
+            req = t("required") if name == "WECOM_URL_BLOCK" else t("optional")
+            print(f"  {name}: {t('not_set')} {req}")
         elif PLACEHOLDER_MARK in url:
-            print(f"  {name}: sample placeholder — needs your own webhook URL")
+            print(f"  {name}: {t('placeholder_set')}")
         else:
             host = urlsplit(url).hostname or "?"
-            print(f"  {name}: configured → https://{host}/…")
+            print(f"  {name}: {t('configured_at', host=host)}")
     print(f"  PHPGUARD_LOG : {LOG_SPEC}")
     log_paths = expand_log_spec()
     if log_paths:
         for p in log_paths:
-            note = ("" if os.path.isfile(p)
-                    else " — does not exist yet (tail -F waits for it)")
-            print(f"    tailing: {p}{note}")
+            note = ("" if os.path.isfile(p) else f" {t('log_missing')}")
+            print(f"    {t('tailing')} {p}{note}")
     else:
-        print("    (no files match yet — wildcard entries are re-scanned "
-              f"every {int(LOG_RESCAN_SECONDS)} s)")
+        print(f"    {t('no_match', n=int(LOG_RESCAN_SECONDS))}")
     errs = config_errors()
     if errs:
-        print("\n✗ configuration is NOT ready:")
+        print(f"\n{t('not_ready')}")
         for e in errs:
             print(f"    {e}")
-        print("\nEdit the config file, then re-run:")
+        print(f"\n{t('edit_rerun')}")
         print(f"  python3 {SCRIPT_PATH} --check")
-        print(f"The service stays stopped while unconfigured — the unit "
-              f"({SERVICE_NAME}) uses RestartPreventExitStatus=2, so it "
-              "does not restart-loop.")
+        print(t("no_loop_note", unit=SERVICE_NAME))
         return 1
-    print("\n✓ configuration OK — next steps:")
-    print(f"  test the webhooks  : python3 {SCRIPT_PATH} --test")
-    print(f"  enable the service : systemctl enable --now {SERVICE_NAME}")
+    print(f"\n{t('ok_next')}")
+    print(f"  {t('next_test', cmd=f'python3 {SCRIPT_PATH} --test')}")
+    print(f"  {t('next_enable', cmd=f'systemctl enable --now {SERVICE_NAME}')}")
     return 0
 
 def run_test() -> int:
@@ -575,38 +736,34 @@ def run_test() -> int:
     errs = config_errors()
     if errs:
         for e in errs:
-            print(f"[test] configuration problem: {e}", file=sys.stderr)
-        print("[test] fix the configuration first — run "
-              f"'python3 {SCRIPT_PATH} --check'", file=sys.stderr)
+            print(t("test_cfg_problem", e=e), file=sys.stderr)
+        print(t("test_fix_first", path=SCRIPT_PATH), file=sys.stderr)
         return 1
     targets = [(n, u) for n, u in (("WECOM_URL_BLOCK", WECOM_URL_BLOCK),
                                    ("WECOM_URL_ALLOW", WECOM_URL_ALLOW),
                                    ("WECOM_URL_LOG", WECOM_URL_LOG)) if u]
     src = md_escape(resolve_source())
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    print(f"[test] sending one test message to {len(targets)} configured "
-          f"webhook(s) (config: {_ENV_FILE})")
+    print(t("test_sending", n=len(targets), file=_ENV_FILE))
     all_ok = True
     for name, url in targets:
         host = urlsplit(url).hostname or "?"
         content = "\n".join([
-            f"**phpguard** — 🔔 test notice — {name}",
-            f"> src: `{src}`",
-            f"> sent: `{stamp}`",
-            f"> config: `{md_escape(_ENV_FILE)}`",
-            "> If you can read this message, this webhook URL works.",
+            f"**phpguard** — {t('test_notice')} — {name}",
+            f"> {t('src_label')}: `{src}`",
+            f"> {t('sent_label')}: `{stamp}`",
+            f"> {t('config_label')}: `{md_escape(_ENV_FILE)}`",
+            t("test_ok_line"),
         ])
         print(f"[test] {name} → https://{host}/… : ", end="", flush=True)
         ok = send_wecom(url, truncate(content, MAX_CONTENT))
-        print("OK (errcode=0)" if ok else "FAILED (details above)")
+        print("OK (errcode=0)" if ok else t("test_failed"))
         all_ok = all_ok and ok
     if all_ok:
-        print("[test] all configured webhooks answered errcode=0 — "
-              "enable the service with:")
+        print(t("test_all_ok"))
         print(f"  systemctl enable --now {SERVICE_NAME}")
         return 0
-    print("[test] at least one webhook failed — check the URL/key and "
-          "NOTIFIER_ALLOWED_WEBHOOK_HOSTS, then re-run --test")
+    print(t("test_failed_some"))
     return 1
 
 if __name__ == "__main__":
