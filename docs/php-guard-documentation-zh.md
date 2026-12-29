@@ -33,6 +33,7 @@ php-guard 拦截以下内部函数：
 - `exec`、`system`、`shell_exec`、`passthru`
 - `proc_open`、`popen`、`pcntl_exec`
 - `putenv`、`dl`、`assert`
+- `mail`、`mb_send_mail`（第 5 参数的 sendmail 参数注入；`mb_send_mail` 在 mbstring 于 guard 之后加载时，于首个请求惰性钩住）
 - `eval()`（通过 `zend_compile_string` 钩子）
 
 每次调用都会记录详细日志。根据配置的模式（及匹配的目录策略）可以：
@@ -56,12 +57,12 @@ php-guard 拦截以下内部函数：
 
 ## 功能特性
 
-- 钩住列出的危险函数和 `eval()`。
+- 钩住列出的危险函数和 `eval()`，包括 `mail()`/`mb_send_mail()`（它们的第 5 参数是 sendmail 参数注入向量，也是 `putenv()`/`LD_PRELOAD` 链的接收者）。
 - 三种主要运行模式外加显式 `none`/`disabled` 状态。
 - 通过 `policy.d/` 实现目录策略（INI 风格文件按路径前缀覆盖模式和 allow-log；最长匹配优先）。
 - 扩展的规则/白名单语法：可选 `field=pattern` 条件（`file`、`backtrace_file`、`header`、`header.<Name>`、`user_agent`），支持 glob 通配符和引号包裹的值；条件之间为 AND；经典两字段规则完全兼容。
 - **Shell 归一化匹配**：对进程执行类函数（`exec`、`system`、`shell_exec`、`passthru`、`proc_open`、`popen`、`pcntl_exec`），规则同时针对归一化后的参数副本求值（剥离引号、解码 `\x`/八进制及 `$'…'` ANSI-C 转义、将 `${IFS}`/`$IFS` 展开为空格、折叠未引用的换行/制表符）。
-- **有界数组渲染**：数组参数渲染为 `[elem1 elem2 …]`（内联字符串/整数，最多 8 个元素，嵌套深度 1），使 `proc_open(['/bin/sh','-c',$cmd])` 和 `pcntl_exec` 的 argv 对规则可见。
+- **有界数组渲染**：数组参数渲染为 `[elem1 elem2 …]`（内联字符串/整数，最多 8 个元素，嵌套深度 1），使 `proc_open(['/bin/sh','-c',$cmd])` 和 `pcntl_exec` 的 argv 对规则可见。字符串键渲染为 `key=value`，因此诸如 `proc_open($cmd, $spec, $pipes, $cwd, ['LD_PRELOAD' => $path])` 的环境变量映射对规则可见（此前变量名位于键中，永远无法被匹配）。
 - 每请求日志行数上限（`guard.max_log_lines_per_request`，默认 1000）；达到上限后发出一个 `TRUNCATED` 行，后续行被抑制。
 - 日志文件大小上限（`guard.max_log_size`，默认 104857600 = 100 MiB）；超过上限后跳过写入并发出一次警告，直到文件被轮转。
 - 参数长度上限（`guard.max_arg_length`，默认 65536 = 64 KiB）：限定用于正则匹配和日志记录的字符串；在阻断模式下超限捕获会以合成规则 `(oversize_args)` 阻断（fail-closed），日志中的截断捕获带有显式的 ` ...[guard:TRUNCATED]` 标记。
@@ -133,6 +134,7 @@ sudo chmod 0755 /etc/php-guard/8.6/policy.d
 - 示例 `rules.conf`，安装到 `/etc/php-guard/<版本>/rules.conf`
 - 默认 `whitelist.conf`，安装到 `/etc/php-guard/<版本>/whitelist.conf`（无激活条目 — fail-closed）
 - logrotate 配置片段，安装到 `/etc/logrotate.d/php<版本>-guard`（每日轮转，保留 14 份，压缩；如运行 PHP-FPM 请取消 `postrotate` 钩子的注释）
+- fail2ban 过滤器，安装到 `/etc/fail2ban/filter.d/php<版本>-guard.conf`（按版本安装，如同 logrotate 片段；可用于封禁产生 BLOCK 事件的主机 — 参见"syslog 通道与 fail2ban"）
 - postinst 通过 `phpenmod` 为所有 SAPI 启用模块
 - prerm 通过 `phpdismod` 禁用模块
 
@@ -165,11 +167,16 @@ guard.policy_owner=root
 guard.policy_group=root
 guard.mode=log
 guard.backtrace=0
+guard.backtrace_log=0
 guard.empty_rules_action=block
 guard.allow_runtime_reload=0
 guard.max_log_lines_per_request=1000
 guard.max_log_size=104857600
 guard.max_arg_length=65536
+guard.include_hook=0
+guard.error_log_hook=0
+guard.log_request_vars=0
+guard.log_channel=file
 ```
 
 所有设置为 `PHP_INI_SYSTEM`。目录级覆盖通过策略文件实现。
@@ -182,12 +189,17 @@ guard.max_arg_length=65536
 - `guard.policy_dir` → `/etc/php-guard/<PHP_MAJOR.MINOR>/policy.d`
 - `guard.policy_owner` / `guard.policy_group` → `root`
 - `guard.mode` → `log`
-- `guard.backtrace` → `0`
+- `guard.backtrace` → `0`（BLOCK 行上的帧列表）
+- `guard.backtrace_log` → `0`（每条被记录行上的帧列表 — `mode=log` 部署的"狩猎模式"）
 - `guard.empty_rules_action` → `block`
 - `guard.allow_runtime_reload` → `0`（禁用）
 - `guard.max_log_lines_per_request` → `1000`
 - `guard.max_log_size` → `104857600`（100 MiB）
 - `guard.max_arg_length` → `65536`（64 KiB）
+- `guard.include_hook` → `0`（关闭；`1` 启用 include/require 的仅日志可见性）
+- `guard.error_log_hook` → `0`（关闭；`1` 启用 error_log() 的仅日志可见性）
+- `guard.log_request_vars` → `0`（关闭；`1` 在 BLOCK 行上捕获 `$_GET`/`$_POST`/`$_COOKIE`）
+- `guard.log_channel` → `file`（`file` / `syslog` / `both`）
 
 `guard.empty_rules_action` 控制 `block_pattern` 模式下无可用规则时的行为（**默认 `block`** — fail-closed）：
 
@@ -257,12 +269,13 @@ shell_exec  .*
 语法：
 
 ```
-函数名  参数模式  [field=pattern ...]
+函数名  参数模式  [field=pattern ...] [action=log|block]
 ```
 
 - 第一个 token：函数名或 `*`（通配）。
 - 第二个 token：参数模式（POSIX ERE），或 `*` 跳过参数检查。
-- 后续 token：可选条件。
+- 后续 token：可选条件，外加至多一个 `action=` token。
+- `action=log` 将规则标记为仅日志：命中时把规则文本记入 guard 日志并**允许**调用 — 这是从 `log` 到 `block_pattern` 分阶段推进的路径（一次提升一条规则）。`action=block` 是默认。命中的 `action=log` 规则永远不会遮蔽阻断规则：只要任何阻断规则命中同一调用，无论规则在文件中的顺序如何，调用都会被阻断（fail-safe）。畸形的 `action` 值会拒绝整行。
 - 值恰好为 `*` 时为 no-op（忽略该条件）。
 - 未写出的字段不检查。
 - 值中的 `*` 为 glob 通配符（匹配任意序列，包括 `/`）。
@@ -320,7 +333,7 @@ exec  "(.*)(&& |\|\| |;)(.*)"  header.User-Agent="*Mozilla*Windows*"
 | float    | 十进制（通过 `serialize_precision`） |
 | bool     | `true` / `false`              |
 | null     | `null`                        |
-| array    | 有界摘要：`[elem1 elem2 …]` — 内联字符串/整数，最多 8 个元素，嵌套深度 1；更深或空数组渲染为 `<array>` |
+| array    | 有界摘要：`[elem1 elem2 …]` — 内联字符串/整数，最多 8 个元素，嵌套深度 1；字符串键渲染为 `key=value`（`proc_open`/`pcntl_exec` 的环境变量映射）；更深或空数组渲染为 `<array>` |
 | object   | `<object>`                    |
 | reference| `<reference>`                 |
 
@@ -340,10 +353,21 @@ exec  "(.*)(&& |\|\| |;)(.*)"  header.User-Agent="*Mozilla*Windows*"
 ## 日志格式
 
 ```
-[2026-12-24 15:00:00] | 12345 | 12345-1703250000123456 | 192.168.1.100 | example.com | /index.php | GET | Mozilla/5.0 | exec | ls \| grep foo | /var/www/app.php:42 | BLOCK\t(.*) (;|\||&&|\$\(|`)(.*)\t@index.php:12 >> handle@/var/www/app.php:38 >> exec@/var/www/app.php:42
+[2026-12-24T15:00:00.123Z] | 12345 | 12345-1703250000123456 | 192.168.1.100 | example.com | /index.php | GET | Mozilla/5.0 | exec | ls \| grep foo | /var/www/app.php:42 | BLOCK\t(.*) (;|\||&&|\$\(|`)(.*)\t@index.php:12 >> handle@/var/www/app.php:38 >> exec@/var/www/app.php:42\tGET[cmd=shell_exec] POST[password=***]
 ```
 
-12 个 `|` 分隔字段；最后字段含三个制表符分隔值：`action`、`rule`、`backtrace`。
+12 个 `|` 分隔字段；最后字段包含制表符分隔的值：`action`、`rule`、`backtrace`，随后（仅在启用 `guard.log_request_vars=1` 的 BLOCK 行上）是请求变量捕获，最后是 referer（`HTTP_REFERER`，无则为 `-`/空）。末尾的制表符字段只会追加、从不插入，因此 `|` 字段数 — 以及针对它编写的每个解析器 — 保持不变；旧日志行只是尾部字段更少。
+
+时间戳为 ISO-8601 UTC、毫秒精度（`2026-12-24T15:00:00.123Z`），因此 guard 行可与访问日志、journald 和通知器明确关联，同一秒内的突发仍可排序。
+
+### 请求变量捕获（BLOCK 行）
+
+启用 `guard.log_request_vars=1` 后，BLOCK 行携带一个末尾字段，包含请求超全局变量的有界渲染 — 利用载荷通常所在之处（`?cmd=`、webshell 请求的 POST body）：
+
+- 格式：`GET[k=v, ...] POST[...] COOKIE[...]`；每组最多 16 对。
+- 整个字段受 `guard.max_arg_length` 约束，被截断时带有 ` ...[guard:TRUNCATED]` 标记。
+- 形似机密的键（`password`、`passwd`、`pwd`、`pass`、`secret`、`token`、`apikey`/`api_key`、`auth`、`authorization`、`credential`、`private`，以及过长无法检查的键）的值在到达日志之前就被脱敏为 `***`。
+- 值与其他字段一样被转义；非标量值渲染为 `<value>`。
 
 转义：`\n`、`\r`、`\t`、`\\`、`|`、`\0`、`<`、`>`、`?`。
 
@@ -367,6 +391,27 @@ exec  "(.*)(&& |\|\| |;)(.*)"  header.User-Agent="*Mozilla*Windows*"
 
 这使得控制台/cron 来源的事件可归因，即使 CLI 运行的 `REMOTE_ADDR` / `HTTP_HOST` 为 `-`。
 
+### syslog 通道与 fail2ban
+
+`guard.log_channel=syslog|both` 会额外（或独占地）通过 `openlog("php-guard", LOG_PID, LOG_AUTH)` 将 **BLOCK 事件**写入 syslog — 每个事件一条有界行（`func`、`rule`、`ip`、`uri`、`request_id`、截断的 `args` 摘录）。它们进入 journald / `auth.log`，`journalctl` 和现有监控无需 tail guard 日志即可看到。`syslog` 模式下 `guard.log_file` 不受影响（完全不写文件）；`both` 保留文件。
+
+软件包附带现成的 fail2ban 过滤器，像 logrotate 片段一样**每个 PHP 版本安装一份**（`packaging/fail2ban-filter.conf` → `/etc/fail2ban/filter.d/php<版本>-guard.conf`；共存的 `phpX.Y-guard` 包永不冲突，每个 jail tail 各自版本的日志）：
+
+```ini
+# jail.local — PHP 8.4 示例
+[php8.4-guard]
+enabled  = true
+filter   = php8.4-guard
+logpath  = /var/log/php8.4-guard.log
+maxretry = 2
+findtime = 600
+bantime  = 3600
+```
+
+fail2ban 本身不是软件包依赖：只有在你启用 jail 时过滤器才会生效。`tests/check-deb.sh` 会断言构建的 `.deb` 中存在按版本的过滤器文件且版本已替换。
+
+过滤器匹配 `REMOTE_ADDR` 字段（`<HOST>`）中含客户端 IP 的 `| BLOCK |` 行。Guard 的字段转义（字段内的字面 `|` 变为 `\|`）保证了未转义的 ` | BLOCK\t` 分隔符只能来自日志写入者，伪造的参数无法伪造 BLOCK 行。CLI 运行在该字段记录 `-`，永不匹配。
+
 ## 企业微信通知器
 
 参见 `guard-notifier.py` 和 `notifier.env.example`。通知器是独立进程，tail 守护日志并将事件转发到企业微信 webhook — 不要合并到 PHP 请求路径。
@@ -378,13 +423,14 @@ exec  "(.*)(&& |\|\| |;)(.*)"  header.User-Agent="*Mozilla*Windows*"
 | `WECOM_URL_BLOCK` | —（必填） | BLOCK 事件 webhook |
 | `WECOM_URL_ALLOW` | 空 | ALLOW 事件 webhook |
 | `WECOM_URL_LOG` | 空 | LOG 事件 webhook |
-| `PHPGUARD_LOG` | `/var/log/php-guard.log` | 要 tail 的守护日志 |
+| `PHPGUARD_LOG` | `/var/log/php<版本>-guard.log` | 要 tail 的 guard 日志：可以是单个路径、逗号分隔的路径列表和/或 shell 通配符 — 例如 `/var/log/php8.6-guard.log,/home/*/guard-cli.log`。覆盖普通用户运行 PHP CLI 的情况 — 其 guard 日志不是 FPM 池写入的全局文件。字面路径即使文件尚不存在也会被跟随（`tail -F` 等待）；通配符条目每 30 秒重新扫描，启动后创建的日志文件会被自动接手。软件包附带的示例配置在构建时按包的 PHP 版本模板化 |
 | `MIN_ACTION` | `BLOCK` | 转发的最低动作级别（`LOG` < `ALLOW` < `BLOCK`） |
 | `ALLOW_FUNC_FILTER` | 空 | 逗号列表：仅这些函数产生 ALLOW 通知 |
 | `DEDUP_WINDOW` / `BATCH_WINDOW` / `BATCH_MAX` | `300` / `15` / `30` | 去重窗口（秒）、批量窗口（秒）、每批最大事件数 |
 | `RATE_LIMIT_PER_MIN` | `18` | 每分钟最大消息数；WeCom errcode `45009` 额外休眠 60 秒 |
 | `MAX_CONTENT` | `3800` | 消息最大大小（字节） |
 | `NOTIFIER_SOURCE_LABEL` | 空 | 硬编码的 `src: …` 来源标签；为空时自动解析（主机名 → FQDN → `HTTP_HOST` → `REMOTE_ADDR`） |
+| `NOTIFIER_LANG` | `en` | 通知器自身输出（`--check`/`--test`、错误消息）及 WeCom 通知内静态标签的消息语言：`en`（默认）、`zh`（中文）、`pl`（波兰语）。可被 `--lang` 命令行参数覆盖。事件数据（函数名、URL、规则、动作）永不翻译 |
 | `NOTIFIER_EXFIL_GUARD` | `1` | 开启 exfil guard：脱敏形似机密的值（`password=`、`token=`、`api_key=` 等 → `***`）并剥离 URI 查询串 |
 | `NOTIFIER_INCLUDE_ARGS` | `0` | 通知中包含 `args:`（exfil guard 开启时默认省略） |
 | `NOTIFIER_INCLUDE_BACKTRACE` | `0` | 通知中包含 `bt:` |
@@ -400,6 +446,116 @@ exec  "(.*)(&& |\|\| |;)(.*)"  header.User-Agent="*Mozilla*Windows*"
 - **Markdown 转义** — 插入 WeCom markdown 消息的每个字段都被转义，伪造的 `User-Agent`/`REMOTE_ADDR` 无法向管理员的 WeCom 客户端注入 markdown。
 - **背压** — 内部队列满时丢弃事件并发出限速警告，而不是阻塞或无限增长。
 
+### 以 systemd 服务安装（Ubuntu 软件包）
+
+通知器**默认不属于 deb 软件包**。普通的 `apt install php8.6-guard` 不会在 `/etc` 中放置任何与通知器相关的内容，也不启用或启动任何服务。软件包将原始材料放在 `/usr/share/php-guard/<版本>/` 下：
+
+| 文件 | 用途 |
+|------|---------|
+| `guard-notifier.py` | 通知器脚本（opt-in 时安装到 `/etc/php-guard/<版本>/`） |
+| `notifier.env.example` | 示例配置（opt-in 时安装为 `notifier.env`；`@PHP_VER@` 占位符在软件包构建时替换） |
+| `php<版本>-guard-notifier.service` | systemd 单元，按此 PHP 版本渲染 |
+| `install-notifier.sh` | 安装器/卸载器 |
+
+在**软件包安装之后**安装通知器（以 PHP 8.6 为例）：
+
+```bash
+sudo /usr/share/php-guard/8.6/install-notifier.sh
+```
+
+成功时它会安装：
+
+- `/etc/php-guard/8.6/guard-notifier.py` — 通知器脚本（模式 0755）；
+- `/etc/php-guard/8.6/notifier.env` — 配置，仅在首次安装时从示例复制（模式 0600 — 存放你的 webhook 密钥；重新运行安装器永远不会覆盖它）；
+- `/etc/systemd/system/php8.6-guard-notifier.service` — 单元（位于 `/etc/systemd/system`，因为它是本地管理的单元，不同于位于 `/usr/lib/systemd/system` 的 `php8.6-fpm.service`）— **安装为禁用状态**；不会自动启用或启动任何东西。
+
+安装器随后打印信息和后续步骤的命令：编辑配置、发送测试消息，以及 `systemctl enable --now php8.6-guard-notifier`。
+
+单元内容：
+
+```ini
+[Unit]
+Description=php8.6-guard WeCom Webhook Notifier
+Documentation=https://github.com/wieslawgolec/php-guard#readme
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/php-guard/8.6/notifier.env
+ExecStart=/usr/bin/python3 /etc/php-guard/8.6/guard-notifier.py
+Restart=always
+RestartSec=5
+RestartPreventExitStatus=2
+User=root
+Group=root
+
+[Install]
+WantedBy=multi-user.target
+```
+
+#### 测试模式与配置检查
+
+通知器脚本有两个面向操作员的模式（外加默认的守护进程模式）：
+
+| 模式 | 作用 | 退出码 |
+|------|--------------|------------|
+| `guard-notifier.py`（无参数） | 运行守护进程（systemd 服务运行的内容） | 任何配置错误时为 `2` |
+| `--test` | 向**每个已配置的 webhook URL**（`WECOM_URL_BLOCK`，以及设置时的 `WECOM_URL_ALLOW`/`WECOM_URL_LOG`）发送一条测试消息并按 URL 报告 `errcode` — 在启用服务之前验证已配置的 URL 可用 | 所有发送都返回 `errcode=0` 时为 `0`；配置无效（不发送任何东西）或任一发送失败时为 `1` |
+| `--check` | 校验配置并打印报告 — 无网络、不发送任何东西 | 已配置时为 `0`；未配置/无效时为 `1` |
+| `--env-file FILE` | 从 `FILE` 加载配置，而不是脚本旁边的 `notifier.env` | — |
+| `--lang LANG` | 输出与通知标签的消息语言：`en` / `zh` / `pl`（覆盖 `NOTIFIER_LANG`） | — |
+
+```bash
+sudo python3 /etc/php-guard/8.6/guard-notifier.py --check   # 离线校验配置
+sudo python3 /etc/php-guard/8.6/guard-notifier.py --test    # 每个已配置 webhook 一条测试消息
+```
+
+仍包含示例占位符（`…key=YOUR_…_KEY`）的 webhook URL 视为**未配置**。
+
+#### 未配置的服务不会重启循环
+
+服务在执行任何操作之前会检查配置：缺失、为空或仍是占位符的 `WECOM_URL_BLOCK`，或任何无效的 webhook URL（非 `https`、带凭据、主机不在 `NOTIFIER_ALLOWED_WEBHOOK_HOSTS` 内），会使通知器把问题打印到 stderr（→ journal）并以退出码 **2** 结束。单元设置 `RestartPreventExitStatus=2`，它针对该退出码停止 `Restart=always` — 因此在配置好之前启动服务只会报告一次问题并保持停止，而不是每 5 秒重启循环：
+
+```bash
+sudo systemctl start php8.6-guard-notifier
+journalctl -u php8.6-guard-notifier     # 显示需要修复的确切内容
+```
+
+配置修复后（`--check` 通过、`--test` 成功），`systemctl start`（或 `enable --now`）正常运行守护进程。任何其他退出（崩溃、`SIGKILL` 等）仍会像以前一样在 `RestartSec=5` 后重启。
+
+#### 服务管理
+
+```bash
+sudo systemctl start    php8.6-guard-notifier
+sudo systemctl stop     php8.6-guard-notifier
+sudo systemctl restart  php8.6-guard-notifier
+sudo systemctl status   php8.6-guard-notifier
+sudo systemctl enable   php8.6-guard-notifier    # 开机自启
+sudo systemctl disable  php8.6-guard-notifier    # 不开机自启
+```
+
+#### 升级与移除
+
+- **软件包升级** — `php<版本>-guard` 的 postinst 会刷新已安装的通知器：脚本和单元被更新到新的软件包版本，操作员的 `notifier.env` 永远不会被改动，运行中的服务会被重启一次（`try-restart`）以加载新脚本。没有先前安装的通知器的全新软件包安装只会打印指向 `install-notifier.sh` 的提示。
+- **移除软件包** — `apt remove php8.6-guard` 不会移除已安装的通知器（脚本、配置和单元不是 dpkg 跟踪的文件）；服务会无害地继续运行（扩展移除后不再有新的 guard 行）。用以下命令清理：
+
+  ```bash
+  sudo /usr/share/php-guard/8.6/install-notifier.sh remove
+  ```
+
+  它会停止/禁用并删除单元和脚本，但**保留** `notifier.env`（你的 webhook 密钥） — 不再需要时手动删除该文件。
+
+## 仅日志可见性钩子（include/require、error_log）
+
+两个 opt-in 钩子将审计追踪扩展到其余 RCE 入口路径，而不做任何阻断决策：
+
+- **`guard.include_hook=1`** — 钩住 `zend_compile_file`，即每个 `include`/`require` 的编译步骤。每个被包含的路径会对照 (a) 内置指示符集（`"://"` — 捕获 `php://input`、`php://filter`、`data://`、`phar://`、`zip://`、远程 URL — `/tmp/`、`/dev/shm`、`/proc/`）和 (b) 函数名为 `include` 的已加载规则进行检查。命中记录为一条 `LOG` 行，函数名为 `include`，参数为路径，并带有匹配的规则或 `(include_indicator:…)`。这显示了**哪个攻击者控制的文件被执行了** — webshell 的典型入口路径 — 补充了显示 shell 随后*做了什么*的 exec 系列钩子。
+- **`guard.error_log_hook=1`** — 钩住 `error_log()`（仅日志；`error_log(..., 1, ...)` 是 `putenv()`/`LD_PRELOAD` 链剩余的接收者）。每次调用记录为一条 `LOG` 行。
+
+两者默认关闭且从不阻断，与 `guard.mode` 无关（`none` 除外，它也禁用它们）。启用后的开销：每个 include 几次 `strstr` 调用外加一次规则求值（约 1–5 µs），每次记录的调用一次日志写入。禁用时唯一开销是一次布尔检查。
+
+主脚本本身也经过同一个钩子：启用 `guard.include_hook=1` 后，每个请求会有一条命名入口脚本的 `include` 行。可通过无白名单的放行（它是仅日志）或不启用钩子来使其静默。
+
 ## 性能
 
 | 操作                          | 大约开销          | 说明 |
@@ -407,10 +563,13 @@ exec  "(.*)(&& |\|\| |;)(.*)"  header.User-Agent="*Mozilla*Windows*"
 | 无钩子调用的请求              | ~0                | 不进入钩子 |
 | 允许的调用（仅日志）          | 10–20 µs          | 主日志写入 |
 | 阻止的调用 + 回溯             | 30–60 µs          | 仅当 `backtrace=1` |
+| 记录的调用 + 回溯（LOG 行）   | 30–60 µs          | 仅当 `backtrace_log=1` |
 | 规则检查（< 200 条）          | 1–5 µs            | 线性扫描 |
 | 规则检查（≥ 200 条）          | ~1 µs + k×regexec | 哈希查找 |
 
 新上限增加整数比较和 `fstat()` — 本地文件系统可忽略。
+
+日志流按路径缓存（打开一次，每行 `flock` + `fflush`）而不是每行 open/`fstat`/close：每次被记录的调用节省约 2–3 次系统调用，这在上限所防御的洪水场景中恰好重要。轮转在约 1 秒内自动被接手：`create` 风格（新 inode）重新打开流，`copytruncate` 通过每次写入的大小检查恢复。在 rename 与下一次重新验证之间写入的行落入已轮转的文件（数据保留在旧文件中）。
 
 ## 安全注意事项
 
@@ -468,6 +627,8 @@ php-guard 拦截一个**固定的**内部函数列表和 `eval()`。它记录每
 
 扩展不轮转 `guard.log_file` 或 `guard.allow_log_file`。将它们放在由轮转管理的路径（logrotate、journald 派生日志或挂载的日志卷），或者设置 `guard.max_log_size` 并在外部轮转。如果两者都无，日志文件将无限增长。
 
+日志流跨请求保持打开，并最多每秒一次按日志路径的身份（dev/inode）重新验证，因此 `logrotate` 的 `create` 在约 1 秒内被检测到，`copytruncate` 立即被检测到。因此，为了正确性不再需要 `postrotate` 重载 — 它只在外部权限更改后重新打开时才有用。
+
 Ubuntu 软件包附带示例 `/etc/logrotate.d/php<版本>-guard` 配置片段（每日轮转，保留 14 份，压缩，`delaycompress`）；如运行 PHP-FPM 请取消 `postrotate` 重载钩子的注释。
 
 `guard.max_log_size` 在文件超过配置大小时停止写入 — 这是安全阀，不能代替轮转。一旦超过阈值，扩展跳过对该路径的进一步写入，直到文件被轮转或截断。
@@ -502,7 +663,7 @@ Webhook 通知器负责其自身的内容转义（如果转发原始日志行）
 
 php-guard 钩住固定列表的内部函数和 `eval()`。以下已知执行汇**未**被钩住：
 
-- `mail()`、`mb_send_mail()`、`error_log()` — 都可用于 `LD_PRELOAD` 风格攻击（参见下文 "`putenv` / `LD_PRELOAD` 链"）。扩展会发出启动警告：`mail()` 的第 5 参数（`additional_params`）是 sendmail 参数注入向量。
+- `error_log()` — 以消息类型 1 调用时可用于 `LD_PRELOAD` 风格攻击（参见上文 "`putenv` / `LD_PRELOAD` 链"）。它太常用于普通诊断，不适合放入可阻断的钩子列表；可用 `guard.error_log_hook=1` 启用仅日志可见性。
 - `imap_open()` — CVE-2018-19518 风格的 RCE，通过构造的邮箱字符串。加载 `imap` 扩展时发出启动警告。
 - `FFI::cdef()` — 仅在 `php.ini` 中 `ffi.enable=true` 时可用于 web 请求。默认 `preload` 阻止它。当 `ffi.enable` 为 `true` 时扩展发出启动警告。
 - `ReflectionFunction` — 反射 API，本身不是执行汇。只有与其他原语结合才可利用。
@@ -518,6 +679,8 @@ php-guard 钩住固定列表的内部函数和 `eval()`。以下已知执行汇*
 1. 攻击者调用 `putenv("LD_PRELOAD=/path/to/evil.so")`。
 2. 攻击者调用 `mail()`（或 `mb_send_mail()` 或 `error_log(..., 1, ...)`）。
 3. `php_mail()` 启动 `sendmail_path`，它继承 `LD_PRELOAD` 并加载 `evil.so`，在 PHP 的限制之外运行攻击者的构造函数。
+
+`mail()` 和 `mb_send_mail()` 已被钩住，因此两个步骤在 guard 日志中均可见；在阻断模式下，链会在任一步骤断开（`putenv` 不会命中攻击者的白名单，且 `mail` 调用可被第 5 参数规则阻断）。
 
 当三个条件同时成立时，该链可从 web SAPI（FPM、Apache mod_php、CGI）利用：`putenv()` 可调用、`sendmail_path` 处存在 sendmail 兼容二进制、攻击者可将 `.so` 写入可读路径。
 
@@ -545,9 +708,20 @@ php-guard 钩住固定列表的内部函数和 `eval()`。以下已知执行汇*
 
 ### `request_id` 唯一性
 
-`request_id` 在 RINIT 中生成为 `<32 位十六进制>-<pid>-<纳秒>-<计数器>`；十六进制部分来自 `/dev/urandom` 的 128 随机位（无 urandom 的系统回退为较弱的 pid/time/clock/rand 组合）。有 urandom 时在实际用途上跨 worker、跨主机唯一。在无 urandom 回退路径上，请将 `request_id` 视为关联辅助而非全局唯一主键。
+`request_id` 在 RINIT 中生成为 `<boot16>-<rnd16>-<pid>-<纳秒>-<计数器>`：`/proc/sys/kernel/random/boot_id` 的前 16 个十六进制字符（每主机-启动唯一）、来自 `getrandom(2)` 的 64 个新鲜随机位（回退到 `/dev/urandom`）、pid、纳秒时间戳和每进程计数器。boot 段即使在降级的 pid/time/clock/rand 回退路径上也保证跨主机、跨启动的唯一性（否则两个主机上同一秒的相同 pid 会碰撞）；在该回退路径上，请将 `request_id` 视为关联辅助而非全局唯一主键。
 
-### 新上限的性能
+### 仅日志可见性钩子（include/require、error_log）
+
+两个 opt-in 钩子将审计追踪扩展到其余 RCE 入口路径，而不做任何阻断决策：
+
+- **`guard.include_hook=1`** — 钩住 `zend_compile_file`，即每个 `include`/`require` 的编译步骤。每个被包含的路径会对照 (a) 内置指示符集（`"://"` — 捕获 `php://input`、`php://filter`、`data://`、`phar://`、`zip://`、远程 URL — `/tmp/`、`/dev/shm`、`/proc/`）和 (b) 函数名为 `include` 的已加载规则进行检查。命中记录为一条 `LOG` 行，函数名为 `include`，参数为路径，并带有匹配的规则或 `(include_indicator:…)`。这显示了**哪个攻击者控制的文件被执行了** — webshell 的典型入口路径 — 补充了显示 shell 随后*做了什么*的 exec 系列钩子。
+- **`guard.error_log_hook=1`** — 钩住 `error_log()`（仅日志；`error_log(..., 1, ...)` 是 `putenv()`/`LD_PRELOAD` 链剩余的接收者）。每次调用记录为一条 `LOG` 行。
+
+两者默认关闭且从不阻断，与 `guard.mode` 无关（`none` 除外，它也禁用它们）。启用后的开销：每个 include 几次 `strstr` 调用外加一次规则求值（约 1–5 µs），每次记录的调用一次日志写入。禁用时唯一开销是一次布尔检查。
+
+主脚本本身也经过同一个钩子：启用 `guard.include_hook=1` 后，每个请求会有一条命名入口脚本的 `include` 行。可通过无白名单的放行（它是仅日志）或不启用钩子来使其静默。
+
+## 新上限的性能
 
 `guard.max_log_lines_per_request` 和 `guard.max_log_size` 每次日志写入增加一个整数比较，每次 `guard_open_log()` 调用增加一次 `fstat()`。在本地文件系统上每次写入的 `fstat()` 可以忽略，但每次 hook 调用增加一次系统调用。在高速率 `log` 模式下，考虑设置较低的 `max_log_lines_per_request`（如 50）以降低总写入速率。`guard.max_arg_length` 限定了每次调用最坏情况下的捕获开销（字符串化 + 转义 + 正则），在洪水场景下是更重要的上限。
 
@@ -555,10 +729,10 @@ php-guard 钩住固定列表的内部函数和 `eval()`。以下已知执行汇*
 
 - 白名单优先于黑名单。
 - 仅当规则数达到 200 时才构建哈希表。
-- `request_id` 在 RINIT 中生成为 `<hex32>-<pid>-<纳秒>-<计数器>`（来自 `/dev/urandom` 的 128 随机位），并在 RSHUTDOWN 中释放。
+- `request_id` 在 RINIT 中生成为 `<boot16>-<rnd16>-<pid>-<ns>-<计数器>`（boot_id 前缀 + 通过 `getrandom(2)`/`/dev/urandom` 获得的 64 随机位），并在 RSHUTDOWN 中释放。
 - HTTP 头按请求缓存：缓存在请求首次评估 `header`/`user_agent` 条件时惰性构建，在 RSHUTDOWN 中释放；规则不需要头的请求永远不会构建它。
 - 参数和规则中的特殊字符在记录前会被转义。
-- 进程函数调用被匹配两次（原始与 shell 归一化的参数串）；两者均受 `guard.max_arg_length` 约束。
+- 进程函数调用被匹配两次（原始与 shell 归一化的参数串），且仅在 `block_pattern` 模式下；在 `log`/`block_all` 中归一化副本不被使用，该通道被跳过。两个通道均受 `guard.max_arg_length` 约束。
 - ZTS 互斥锁保护所有规则表的修改与查找。
 - 额外的始终可用互斥锁序列化进程内的日志写入。
 - 模块注册为 `"guard"`。

@@ -3,6 +3,162 @@
 All notable changes to php-guard are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased 0.0.3-alpha]
+
+### Fixed
+
+- Directory policies no longer leak their `guard.mode` /
+  `guard.allow_log_file` override into later requests served by the same
+  worker process. `RINIT` now restores the php.ini base values before
+  the policy is re-applied; previously a `block_all` (or `log`) policy
+  for one path bled into every following request — fail-open whenever
+  the leaked mode was weaker than the base mode. Regression test
+  `tests/test_policy_mode_reset.php` covers two sequential requests in
+  one `php -S` process.
+- `proc_open()` / `pcntl_exec()` environment maps are visible to rules:
+  string keys of array arguments now render as `key=value`
+  (`[LD_PRELOAD=/tmp/x.so]`), previously only the values were shown, so
+  the variable name lived in the key and the shipped
+  `LD_PRELOAD|LD_LIBRARY_PATH|…=` rule could never match. The shipped
+  rule set now also matches the rendered `[LD_PRELOAD=` form.
+- `$_SERVER`-derived log fields (referer and friends) also resolve from
+  the global symbol table, so CLI runs and scripts that rebuild
+  `$_SERVER` see the same values as web SAPIs.
+- The shipped notifier sample config and the documentation pointed
+  `PHPGUARD_LOG` at `/var/log/php-guard.log`, but the extension's default
+  log file is per PHP version (`/var/log/php<version>-guard.log`) — a
+  notifier configured from the sample would have tailed a file nothing
+  writes to. The sample config is now templated with the package's PHP
+  version at build time.
+
+### Added
+
+- **Ubuntu systemd service for the WeCom notifier, opt-in.** The deb
+  packages ship the notifier material under `/usr/share/php-guard/<ver>/`
+  (`guard-notifier.py`, the templated `notifier.env.example`, a rendered
+  `php<ver>-guard-notifier.service` unit and `install-notifier.sh`) —
+  plain `apt install php<ver>-guard` places nothing notifier-related into
+  `/etc` and enables nothing. Running
+  `sudo /usr/share/php-guard/<ver>/install-notifier.sh` installs the
+  script and a sample `/etc/php-guard/<ver>/notifier.env` (mode 0600,
+  never overwritten on re-install) plus the unit
+  `/etc/systemd/system/php<ver>-guard-notifier.service` **disabled**, then
+  prints the test / enable / start / stop / restart commands. Package
+  upgrades refresh an already-installed notifier (script + unit only —
+  the operator's `notifier.env` is never touched; a running service is
+  `try-restart`ed once) and a fresh install gets a hint pointing at the
+  installer. `install-notifier.sh remove` reverts it (the configuration
+  file is kept). Covered by `tests/check-deb.sh` payload assertions and a
+  new CI job that renders the payload, verifies the unit with
+  `systemd-analyze`, installs it, proves an unconfigured start does not
+  restart-loop and exercises install/re-install/remove.
+- **Notifier `--test` and `--check` modes** (`guard-notifier.py
+  --test`, `--check`, `--env-file FILE`). `--test` sends one test
+  message to every configured webhook URL and reports per-URL results
+  (exit 0 only when all answer `errcode=0`), so the operator can verify
+  the configured URLs work before enabling the service; `--check`
+  validates the configuration offline (exit 0 ready / 1 not configured)
+  and prints a report. `--env-file` loads a configuration from an
+  explicit path; when run as a script the notifier always loads
+  `notifier.env` from its own directory first (file values win over
+  inherited variables), so manual runs see exactly what the systemd
+  service sees.
+- **Multiple guard logs per notifier** — `PHPGUARD_LOG` now accepts a
+  comma-separated list of paths and shell wildcards (e.g.
+  `/var/log/php8.6-guard.log,/home/*/guard-cli.log`). The notifier keeps
+  one `tail -F` per resolved file and re-expands the spec every 30 s, so
+  wildcard-matched log files created after startup are picked up
+  automatically. This covers CLI PHP runs by normal users: guard then
+  logs to a per-user file the global (root-owned) log misses, and one
+  notifier tails all of them. `--check` lists every resolved file.
+- **Notifier message language (en/zh/pl).** The notifier's own output
+  (`--check`/`--test` reports, fatal configuration messages) and the
+  static labels inside WeCom notices can switch between English
+  (default), Chinese (中文) and Polish (polski) via the `NOTIFIER_LANG`
+  config setting or the new `--lang` CLI flag (the flag wins). Event
+  data (function names, URLs, rules, actions) is never translated;
+  unknown language values fall back to English with a warning.
+- **Unconfigured services cannot restart-loop.** Configuration errors
+  (missing or still-placeholder `WECOM_URL_BLOCK` — the sample
+  `…key=YOUR_…_KEY` counts as not configured — and any invalid webhook
+  URL) now exit with code 2 in every mode, and the unit sets
+  `RestartPreventExitStatus=2`: starting the service before it is
+  configured reports the problem to the journal once and stays stopped
+  instead of restart-looping every 5 seconds.
+- **Polish and Chinese documentation updated to match the English doc**
+  for all changes in this release (hooks, log format, syslog/fail2ban,
+  notifier systemd service, multi-log `PHPGUARD_LOG`, request_id,
+  design notes).
+- `mail()` and `mb_send_mail()` are hooked like the other dangerous
+  functions (the 5th parameter is the sendmail argument-injection vector
+  and the receiver of the `putenv()`/`LD_PRELOAD` chain; `mb_send_mail`
+  is hooked lazily at the first request when mbstring loads after
+  guard). The obsolete "mail() is not hooked" startup warning is gone,
+  and the shipped rules gain `mail`/`mb_send_mail` 5th-parameter rules.
+- Log-only visibility hooks, off by default: `guard.include_hook=1`
+  records `include`/`require` of attacker-controlled paths (stream
+  wrappers such as `php://filter`, `/tmp` staging) via a
+  `zend_compile_file` hook — the log line shows which attacker path got
+  executed, complementing the exec-family hooks that show what the shell
+  then did; `guard.error_log_hook=1` records `error_log()` calls. Both
+  never block, so they cannot take a busy application down; rules named
+  `include` shape what is logged. `tests/test_include_hook.php`.
+- Per-rule `action=log`: a matching rule records its rule text and
+  allows the call — the staged-rollout path from `log` to
+  `block_pattern`, one rule at a time. A matching `action=log` rule
+  never shadows a blocking rule: blocking wins regardless of rule order
+  (fail-safe). `tests/test_rule_action_log.php`.
+- `guard.backtrace_log=1`: frame list on every logged line (LOG/ALLOW
+  too), not only BLOCK — the hunting mode for the default `mode=log`
+  deployment. `tests/test_backtrace_log.php`.
+- `guard.log_request_vars=1`: BLOCK lines capture
+  `$_GET`/`$_POST`/`$_COOKIE` (where the exploit payload usually lives)
+  as a trailing tab field, bounded by `guard.max_arg_length`, with
+  secret-looking keys (`password`, `token`, `api_key`, …) redacted to
+  `***` before the value ever reaches the log. `tests/test_request_vars.php`.
+- `HTTP_REFERER` is recorded as a trailing tab field (frequently the
+  entry point of the exploit chain); the pipe-field count — and every
+  existing parser — is unchanged, and the notifier parses it (older
+  three-field lines still parse).
+- `guard.log_channel = file|syslog|both`: BLOCK events can additionally
+  (or exclusively) go to syslog (`php-guard`, `LOG_PID`, `LOG_AUTH`) —
+  journald/`auth.log`, where existing monitoring sees them. A ready
+  fail2ban filter ships in `packaging/fail2ban-filter.conf`
+  (`REMOTE_ADDR`-anchored `<HOST>` match on `| BLOCK |` lines; the
+  field escaping guarantees a crafted argument cannot forge one).
+  `tests/test_syslog_channel.php`.
+- `request_id` now embeds a host-boot segment (first 16 hex chars of
+  `/proc/sys/kernel/random/boot_id`) plus 64 random bits from
+  `getrandom(2)` (falling back to `/dev/urandom`), making it unique
+  between hosts and boots even on the degraded randomness fallback.
+  `tests/test_request_id.php`.
+- Log timestamps are ISO-8601 UTC with millisecond precision
+  (`2026-12-28T12:34:56.789Z`) for unambiguous correlation with access
+  logs, journald and the notifier.
+
+### Changed (performance)
+
+- The log stream is cached per path (opened once, `flock` + `fflush` per
+  line) instead of open/`fstat`/close per line: ~2–3 syscalls saved per
+  logged call, measured ~26% faster on a 5000-call hooked+logged loop.
+  Rotation is picked up automatically within ~1 s (`create`-style reopens,
+  `copytruncate` resumes on the per-write size check).
+  `tests/test_log_rotation.php`.
+- The shell-normalization pass runs only in `block_pattern` mode: in
+  `log` mode its result was discarded and in `block_all` rules are never
+  evaluated.
+- `request_id` randomness uses the `getrandom(2)` syscall when available
+  (one syscall instead of open+read+close of `/dev/urandom` per request).
+- The rules/whitelist reload-mtime bookkeeping uses atomics (ZTS torn-read
+  safety; the reload itself was already serialized).
+
+### Removed
+
+- Duplicate `safe_uri()` definition in `guard-notifier.py` (the second,
+  silently shadowing copy); the notifier now also understands the new
+  trailing log fields (referer, request vars) and shows the referer in
+  notices.
+
 ## [0.0.2-alpha] - 2026-12-28
 
 ### Added

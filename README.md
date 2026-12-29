@@ -7,24 +7,29 @@ It supports PHP 7.0 through 8.7 (including the current git master).
 
 ## Features
 
-- Hooks dangerous functions: `exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`, `putenv`, `dl`, `assert`, and `eval()`.
+- Hooks dangerous functions: `exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`, `putenv`, `dl`, `assert`, `mail`, `mb_send_mail`, and `eval()`.
+- **Log-only visibility hooks** (off by default): `guard.include_hook=1` records `include`/`require` of attacker-controlled paths (stream wrappers such as `php://filter`, `/tmp` staging) in the guard log — the log line shows *which* attacker path got executed; `guard.error_log_hook=1` records `error_log()` calls. Both never block, so they cannot take down a busy application.
 - Operating modes: `log`, `block_all` (unconditionally blocks before any regex — the only bypass-resistant mode), `block_pattern`, plus explicit `none`/`disabled`.
 - Secure directory policy system (`guard.policy_dir`) for per-path overrides (longest prefix match; loaded at MINIT with ownership checks and `O_NOFOLLOW`).
+- **Per-rule `action=log`**: mark individual rules as log-only for a staged rollout from `log` to `block_pattern` — a matching `action=log` rule records its rule text and allows the call, but never shadows a blocking rule (blocking always wins, regardless of rule order).
 - **Extended rule / whitelist syntax**: optional `field=pattern` conditions after the function and argument pattern. Supported fields: `file`, `backtrace_file`, `header`, `header.<Name>`, `user_agent`. Glob wildcards (`*`) and quoted values supported. Conditions are ANDed. Fully backward compatible with classic two-token rules.
 - **Shell-normalized matching**: for the process-execution functions (`exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`) rules are also evaluated against a shell-normalized copy of the arguments — quotes stripped, `\x`/octal and `$'…'` ANSI-C escapes decoded, `${IFS}`/`$IFS` expanded, unquoted newlines/tabs folded — so `c'a't` and `cat${IFS}` obfuscations still hit plain rules.
-- **Bounded array rendering**: array arguments render as `[elem1 elem2 …]` (up to 8 elements) instead of opaque `<array>`, making `proc_open(['/bin/sh','-c',$cmd])` and `pcntl_exec` argv visible to rules.
+- **Bounded array rendering**: array arguments render as `[elem1 elem2 …]` (up to 8 elements) instead of opaque `<array>`, making `proc_open('/bin/sh','-c',$cmd)` and `pcntl_exec` argv visible to rules. String keys render as `key=value`, so env maps like `proc_open(..., ['LD_PRELOAD' => $path])` are visible to rules too.
 - Configurable behaviour when no usable rules exist in `block_pattern` mode (`guard.empty_rules_action`, **default `block`** — fail-closed).
 - Per-request log line cap (`guard.max_log_lines_per_request`, default 1000) with a single `TRUNCATED` line.
 - Log file size cap (`guard.max_log_size`, default 100 MiB); skips writes with a warning until rotated.
 - **Argument length cap** (`guard.max_arg_length`, default 64 KiB) — bounds the string used for regex matching and logging; in blocking modes an oversize capture is blocked with the synthetic rule `(oversize_args)` (fail-closed), and logged captures are truncated with an explicit ` ...[guard:TRUNCATED]` marker.
-- CLI context in logs: `[cli:user=…,script=…,parent=…]` for `cli`/`phpdbg` SAPIs (with `guard.backtrace=1`).
+- **`guard.log_request_vars=1`**: BLOCK lines capture `$_GET`/`$_POST`/`$_COOKIE` (the exploit payload usually lives there) with secret-looking keys redacted to `***` and the field bounded by `guard.max_arg_length`. Paid only when a block fires.
+- CLI context in logs: `[cli:user=…,script=…,parent=…]` for `cli`/`phpdbg` SAPIs (with `guard.backtrace=1` or `guard.backtrace_log=1`).
+- **`guard.backtrace_log=1`**: frame list on every logged line, not only BLOCK — the hunting mode for the default `mode=log` deployment, where the include chain that led to a webshell call matters most. Timestamps are ISO-8601 UTC with millisecond precision for unambiguous correlation with access logs/journald.
 - `guard_reload()` gated behind `guard.allow_runtime_reload` (default `0`).
 - Startup warnings for uncovered sinks (`ffi.enable=true`, `imap`, `mailparse`, and `mail()`'s sendmail argument-injection surface).
 - Optional separate allow-log file.
 - Automatic rules reload when the rules or whitelist file mtime changes (checked in RINIT).
 - Rules, whitelist, and policy files are loaded through a hardened path: `O_NOFOLLOW`, owner/group checks (`guard.policy_owner`/`guard.policy_group`), refusal of world-writable and non-regular files, 4 MiB size limit.
 - Thread-safe rule access on ZTS builds.
-- Optional WeCom (WeChat Work) webhook notifier with deduplication, batching, rate-limit handling, source labelling (`src: …`), secret redaction, and webhook host allow-listing.
+- **Syslog/journald channel** (`guard.log_channel=syslog|both`): BLOCK events also go to syslog (`php-guard`, `LOG_AUTH`/`LOG_PID`) where `journalctl` and existing infra see them — pairs with the shipped **fail2ban filter**, installed per PHP version as `/etc/fail2ban/filter.d/php<version>-guard.conf`, to ban hosts producing guard BLOCK events.
+- Optional WeCom (WeChat Work) webhook notifier with deduplication, batching, rate-limit handling, source labelling (`src: …`), secret redaction, and webhook host allow-listing. **Ships as an opt-in Ubuntu systemd service**: the package carries the raw material under `/usr/share/php-guard/<ver>/`, and `install-notifier.sh` installs the script + sample config into `/etc/php-guard/<ver>/` plus a **disabled** `php<ver>-guard-notifier.service` unit; the notifier script has a `--test` mode (send a test message to every configured webhook) and an offline `--check` mode, `PHPGUARD_LOG` accepts a comma-separated list of log files with wildcards (covers CLI PHP runs by normal users, whose guard log is not the global file), messages can be switched between English, Chinese (中文) and Polish (polski) via `NOTIFIER_LANG` / `--lang`, and an unconfigured service cannot restart-loop (exit code 2 + `RestartPreventExitStatus=2`).
 
 ## Supported PHP Versions
 
@@ -64,7 +69,7 @@ Recommended posture:
 5. Leave `guard.allow_runtime_reload=0`.
 6. Treat rules files, whitelist, and `policy.d` as trusted computing base (not writable by the PHP worker).
 
-Known uncovered execution sinks include `mail()`, `mb_send_mail()`, `error_log()`, `imap_open()`, `FFI` (when `ffi.enable=true`), and `include`/`require` of attacker-controlled files. See the full documentation for details.
+Known uncovered execution sinks include `error_log()`, `imap_open()`, `FFI` (when `ffi.enable=true`), and `include`/`require` of attacker-controlled files. `mail()` and `mb_send_mail()` are hooked (5th-parameter sendmail argument injection and the `putenv()`/`LD_PRELOAD` chain). See the full documentation for details.
 
 ## Quick Start
 
@@ -101,6 +106,31 @@ It installs `guard.so`, enables the extension via `phpenmod`, and places a defau
 
 See the full documentation for verification steps, directory policies, and configuration.  
 The default `guard.mode=log` is safe to deploy. For production `block_pattern` the default `empty_rules_action=block` is already fail-closed.
+
+### Optional: WeCom notifier as a systemd service (Ubuntu)
+
+The WeCom notifier is **not installed by default** — plain `apt install php8.6-guard` places nothing notifier-related into `/etc` and enables no service. The package ships the raw material under `/usr/share/php-guard/8.6/` instead. To opt in:
+
+```bash
+sudo /usr/share/php-guard/8.6/install-notifier.sh
+```
+
+This installs the notifier script and a sample configuration (`/etc/php-guard/8.6/notifier.env`, mode 0600, never overwritten on re-install) plus the systemd unit `/etc/systemd/system/php8.6-guard-notifier.service` — **disabled** — and prints the next-step commands. Then:
+
+1. Put your webhook URL(s) into the configuration (`WECOM_URL_BLOCK` is required).
+2. Verify the configured URLs actually work — sends one test message per configured webhook:
+
+   ```bash
+   sudo python3 /etc/php-guard/8.6/guard-notifier.py --test
+   ```
+
+3. Enable and start the service:
+
+   ```bash
+   sudo systemctl enable --now php8.6-guard-notifier
+   ```
+
+Manage it with `systemctl start/stop/restart/status/disable php8.6-guard-notifier`. While the configuration is missing or still contains the sample placeholder, the service refuses to run (exit code 2, `RestartPreventExitStatus=2` in the unit) instead of restart-looping — `journalctl -u php8.6-guard-notifier` shows what to fix, and `sudo python3 /etc/php-guard/8.6/guard-notifier.py --check` validates the configuration offline. See the documentation for details.
 
 ### Build from source (alternative)
 
@@ -139,10 +169,10 @@ sudo phpenmod -v 8.6 guard
 * `config.m4` – Autotools configuration
 * `build.sh` – multi-version build script
 * `tools/package.sh` – generates the Ubuntu packages (`phpX.Y-guard`)
-* `guard-notifier.py` – WeCom notifier daemon
+* `guard-notifier.py` – WeCom notifier daemon (`--test` / `--check` modes)
 * `notifier.env.example` – example environment file for the notifier
 * `docs/` – detailed documentation in English, Polish, and Chinese
-* `packaging/` – packaging templates (`guard.ini`, `rules.conf`, `whitelist.conf`, `logrotate.conf`, etc.)
+* `packaging/` – packaging templates (`guard.ini`, `rules.conf`, `whitelist.conf`, `logrotate.conf`, `notifier.service.in`, `install-notifier.sh`, etc.)
 
 ## Support the project
 

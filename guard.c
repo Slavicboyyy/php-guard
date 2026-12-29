@@ -28,6 +28,10 @@
 #include <ctype.h>
 #include <fnmatch.h>
 #include <sys/random.h>
+#include <syslog.h>
+#if defined(__linux__)
+#include <sys/syscall.h>      /* SYS_getrandom (kernel >= 3.17) */
+#endif
 
 #define GUARD_VERSION "0.0.2-alpha"
 
@@ -41,6 +45,10 @@
 #define GUARD_EMPTY_RULES_ALLOW 0
 #define GUARD_EMPTY_RULES_BLOCK 1
 #define GUARD_EMPTY_RULES_LOG   2
+
+#define GUARD_LOG_CHANNEL_FILE   0   /* guard.log_file only (default)   */
+#define GUARD_LOG_CHANNEL_SYSLOG 1   /* syslog BLOCK events only        */
+#define GUARD_LOG_CHANNEL_BOTH    2   /* file + syslog BLOCK events      */
 
 /* Stringify PHP_MAJOR_VERSION / PHP_MINOR_VERSION into "8.1" form */
 #define GUARD_STR_HELPER(x) #x
@@ -76,6 +84,17 @@ static pthread_mutex_t guard_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t guard_log_mutex = PTHREAD_MUTEX_INITIALIZER;
 #define GUARD_LOG_LOCK()   pthread_mutex_lock(&guard_log_mutex)
 #define GUARD_LOG_UNLOCK() pthread_mutex_unlock(&guard_log_mutex)
+
+/* Base (php.ini / pool) values of guard.mode and guard.allow_log_file,
+ * captured once at MINIT after the INI entries are registered.
+ * guard_apply_dir_policy() writes GUARD_G(mode)/GUARD_G(allow_log_file)
+ * directly for the matching request.  RINIT restores these base values
+ * before the policy is re-applied, so a directory override can never leak
+ * into a later request served by the same worker process (which would be
+ * fail-open whenever the leaked mode is weaker than the base mode, e.g. a
+ * "log" policy bleeding into requests whose base mode is block_all). */
+static zend_long guard_base_mode = GUARD_MODE_LOG;
+static char     *guard_base_allow_log_file = NULL;
 
 #if PHP_VERSION_ID < 80000
 #ifndef RETURN_THROWS
@@ -128,6 +147,13 @@ static guard_compile_string_t orig_compile_string = NULL;
 /* Per-process request counter for unique request_id (safe under ZTS via atomic) */
 static atomic_ullong guard_request_counter = 0;
 
+/* Rules/whitelist mtime seen at the last reload.  Atomics (not plain
+ * statics) so concurrent RINIT threads under ZTS cannot observe torn
+ * values; the actual reload remains serialized by GUARD_LOCK inside
+ * guard_load_rules(). */
+static atomic_llong guard_last_rules_mtime     = 0;
+static atomic_llong guard_last_whitelist_mtime  = 0;
+
 /* Extra matchable fields for guard_list rules / whitelist entries.
  *
  * Rule grammar (both rules.conf and the whitelist file):
@@ -172,6 +198,10 @@ typedef struct {
     regex_t regex;
     int    regex_ok;
     int    is_wildcard;
+    int    action_log;      /* matched rule records its rule text in the
+                             * log but does NOT block; a matching blocking
+                             * rule still wins regardless of order
+                             * (fail-safe).  Set by "action=log". */
     guard_condition *conditions;
     int    condition_count;
     int    condition_cap;
@@ -184,6 +214,13 @@ static int            rules_cap   = 0;
 static guard_rule *whitelist       = NULL;
 static int            whitelist_count = 0;
 static int            whitelist_cap   = 0;
+
+/* Set when any loaded rule's function name is exactly "include" (used by
+ * the log-only include/require visibility hook; recomputed on every rule
+ * load).  When no include rules exist the hook only logs paths that hit
+ * a built-in suspicious-path indicator; when include rules exist they are
+ * evaluated in full. */
+static int guard_include_rules_present = 0;
 
 static atomic_int guard_need_headers = 0;
 static atomic_int guard_need_bt_file = 0;
@@ -222,11 +259,16 @@ ZEND_BEGIN_MODULE_GLOBALS(guard)
     char        *policy_group;
     zend_long    mode;
     zend_bool    backtrace;
+    zend_bool    backtrace_log;
     zend_long    empty_rules_action;
     zend_bool    allow_runtime_reload;
     zend_long    max_log_lines_per_request;
     zend_long    max_log_size;
     zend_long    max_arg_length;
+    zend_bool    include_hook;    /* log-only visibility for include/require */
+    zend_bool    error_log_hook; /* log-only visibility for error_log()     */
+    zend_bool    log_request_vars; /* GET/POST/COOKIE on BLOCK lines        */
+    zend_long    log_channel;      /* file / syslog / both                  */
     zend_long    log_lines_this_request;
     zend_bool    log_limit_reached;
     zend_string *request_id;
@@ -254,12 +296,17 @@ PHP_GINIT_FUNCTION(guard)
     guard_globals->whitelist_file = GUARD_DEFAULT_EXCEPTION_FILE;
     guard_globals->mode           = GUARD_MODE_LOG;
     guard_globals->backtrace      = 0;
+    guard_globals->backtrace_log  = 0;
     guard_globals->policy_owner   = "root";
     guard_globals->policy_group   = "root";
     guard_globals->allow_runtime_reload = 0;
     guard_globals->max_log_lines_per_request = 1000;
     guard_globals->max_log_size = 104857600;   /* 100 MB */
     guard_globals->max_arg_length = 65536;     /* 64 KB */
+    guard_globals->include_hook     = 0;
+    guard_globals->error_log_hook = 0;
+    guard_globals->log_request_vars = 0;
+    guard_globals->log_channel      = 0;    /* GUARD_LOG_CHANNEL_FILE */
     guard_globals->log_lines_this_request = 0;
     guard_globals->log_limit_reached = 0;
     guard_globals->request_id     = NULL;
@@ -271,6 +318,7 @@ PHP_GINIT_FUNCTION(guard)
 /* Forward declaration required because the function is used in PHP_INI_BEGIN below */
 static PHP_INI_MH(OnUpdateMode);
 static PHP_INI_MH(OnUpdateEmptyRulesAction);
+static PHP_INI_MH(OnUpdateLogChannel);
 
 PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("guard.log_file", GUARD_DEFAULT_LOG_FILE,
@@ -300,6 +348,12 @@ PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("guard.backtrace", "0",
                       PHP_INI_SYSTEM, OnUpdateBool,
                       backtrace, zend_guard_globals, guard_globals)
+    /* Frames on every logged line (LOG/ALLOW/BLOCK), not only BLOCK.
+     * This is the hunting mode: default deployments run mode=log, which
+     * is exactly where the include chain of a webshell matters most. */
+    STD_PHP_INI_ENTRY("guard.backtrace_log", "0",
+                      PHP_INI_SYSTEM, OnUpdateBool,
+                      backtrace_log, zend_guard_globals, guard_globals)
     STD_PHP_INI_ENTRY("guard.allow_runtime_reload", "0",
                       PHP_INI_SYSTEM, OnUpdateBool,
                       allow_runtime_reload, zend_guard_globals, guard_globals)
@@ -318,10 +372,62 @@ PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("guard.max_arg_length", "65536",
                       PHP_INI_SYSTEM, OnUpdateLong,
                       max_arg_length, zend_guard_globals, guard_globals)
+    /* Log-only visibility hooks.  Both are OFF by default: include is on
+     * the hot path of every framework request, and error_log() is used
+     * for ordinary diagnostics.  When enabled they only record calls in
+     * the guard log; they never block and ignore the mode (except none).
+     * Rules with the function name "include" shape what gets logged for
+     * include/require; error_log calls are logged unconditionally. */
+    STD_PHP_INI_ENTRY("guard.include_hook", "0",
+                      PHP_INI_SYSTEM, OnUpdateBool,
+                      include_hook, zend_guard_globals, guard_globals)
+    STD_PHP_INI_ENTRY("guard.error_log_hook", "0",
+                      PHP_INI_SYSTEM, OnUpdateBool,
+                      error_log_hook, zend_guard_globals, guard_globals)
+    /* Capture $_GET/$_POST/$_COOKIE on BLOCK lines (the exploit payload
+     * usually lives there: ?cmd=..., POST body of a webshell request).
+     * Secret-looking keys are redacted to "***"; the whole field is
+     * bounded by guard.max_arg_length.  BLOCK lines only: the cost is
+     * paid exactly when the forensic content matters. */
+    STD_PHP_INI_ENTRY("guard.log_request_vars", "0",
+                      PHP_INI_SYSTEM, OnUpdateBool,
+                      log_request_vars, zend_guard_globals, guard_globals)
+    /* Where guard lines go: "file" (default, unchanged), "syslog"
+     * (BLOCK events only, via openlog("php-guard", LOG_PID, LOG_AUTH) —
+     * lands in journald/auth.log where existing infra sees them), or
+     * "both". */
+    PHP_INI_ENTRY("guard.log_channel", "file", PHP_INI_SYSTEM,
+                  OnUpdateLogChannel)
 PHP_INI_END()
 
 static int guard_random_bytes(void *buf, size_t len)
 {
+#if defined(__linux__) && defined(SYS_getrandom)
+    /* getrandom(2): one syscall, no fd lifecycle (the /dev/urandom path
+     * costs open+read+close per call).  Fall back to the fd path when
+     * the syscall is unavailable or fails. */
+    {
+        size_t off = 0;
+        while (off < len) {
+            ssize_t n = (ssize_t)syscall(SYS_getrandom,
+                                         (char *)buf + off,
+                                         len - off, 0);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (n == 0) {
+                break;
+            }
+            off += (size_t)n;
+        }
+        if (off == len) {
+            return 0;
+        }
+    }
+#endif
     int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         return -1;
@@ -343,10 +449,82 @@ static int guard_random_bytes(void *buf, size_t len)
     return 0;
 }
 
+/* Host-boot segment of the request_id: the first 16 hex chars of
+ * /proc/sys/kernel/random/boot_id (unique per host-boot), read once per
+ * process.  With getrandom() the random half already makes collisions
+ * implausible; the boot segment additionally guarantees uniqueness
+ * BETWEEN HOSTS AND BOOTS even on the degraded pid/time/clock/rand
+ * fallback, where the same pid at the same second on two hosts would
+ * otherwise collide.  Fallback when boot_id is unreadable: 8 fresh
+ * random bytes. */
+static char guard_boot_segment[17] = "";
+
+static void guard_boot_segment_init(void)
+{
+    static const char h[] = "0123456789abcdef";
+    char raw[64];
+    ssize_t got = -1;
+    int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        size_t off = 0;
+        while (off < sizeof(raw) - 1) {
+            ssize_t n = read(fd, raw + off, sizeof(raw) - 1 - off);
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                break;
+            }
+            off += (size_t)n;
+        }
+        raw[off] = '\0';
+        got = (ssize_t)off;
+        close(fd);
+    }
+
+    /* Strip dashes/newlines, keep the first 16 hex chars. */
+    if (got > 0) {
+        size_t o = 0;
+        for (ssize_t i = 0; i < got && o < 16; i++) {
+            char c = raw[i];
+            if ((c >= '0' && c <= '9') ||
+                (c >= 'a' && c <= 'f') ||
+                (c >= 'A' && c <= 'F')) {
+                guard_boot_segment[o++] = (char)tolower((unsigned char)c);
+            }
+        }
+        guard_boot_segment[o] = '\0';
+        if (o >= 8) {
+            return;
+        }
+    }
+
+    /* Fallback: 8 random bytes, 16 hex chars. */
+    unsigned char rnd[8];
+    if (guard_random_bytes(rnd, sizeof(rnd)) == 0) {
+        for (size_t i = 0; i < sizeof(rnd); i++) {
+            guard_boot_segment[i * 2]     = h[rnd[i] >> 4];
+            guard_boot_segment[i * 2 + 1] = h[rnd[i] & 0x0f];
+        }
+        guard_boot_segment[16] = '\0';
+    } else {
+        snprintf(guard_boot_segment, sizeof(guard_boot_segment),
+                 "%08x%08x", (unsigned)getpid(), (unsigned)time(NULL));
+    }
+}
+
 static void guard_generate_request_id(void)
 {
-    unsigned char rnd[16];
-    char hex[33];
+    if (guard_boot_segment[0] == '\0') {
+        GUARD_LOG_LOCK();
+        if (guard_boot_segment[0] == '\0') {
+            guard_boot_segment_init();
+        }
+        GUARD_LOG_UNLOCK();
+    }
+
+    unsigned char rnd[8];
+    char hex[17];
 
     if (guard_random_bytes(rnd, sizeof(rnd)) == 0) {
         static const char h[] = "0123456789abcdef";
@@ -354,12 +532,10 @@ static void guard_generate_request_id(void)
             hex[i * 2]     = h[rnd[i] >> 4];
             hex[i * 2 + 1] = h[rnd[i] & 0x0f];
         }
-        hex[32] = '\0';
+        hex[16] = '\0';
     } else {
-        snprintf(hex, sizeof(hex), "%08x%08x%08x%08x",
-                 (unsigned)getpid(),
+        snprintf(hex, sizeof(hex), "%08x%08x",
                  (unsigned)time(NULL),
-                 (unsigned)clock(),
                  (unsigned)rand());
     }
 
@@ -370,9 +546,9 @@ static void guard_generate_request_id(void)
         (unsigned long long)ts.tv_nsec;
     unsigned long long cnt = atomic_fetch_add(&guard_request_counter, 1);
 
-    char buf[128];
-    int n = snprintf(buf, sizeof(buf), "%s-%d-%llu-%llu",
-                     hex, (int)getpid(), ns, cnt);
+    char buf[160];
+    int n = snprintf(buf, sizeof(buf), "%s-%s-%d-%llu-%llu",
+                     guard_boot_segment, hex, (int)getpid(), ns, cnt);
 
     if (GUARD_G(request_id)) {
         zend_string_release(GUARD_G(request_id));
@@ -382,11 +558,29 @@ static void guard_generate_request_id(void)
 
 static zend_string *get_server_var(const char *key)
 {
+    zval *val = NULL;
     zval *server = &PG(http_globals)[TRACK_VARS_SERVER];
-    if (Z_TYPE_P(server) != IS_ARRAY) return NULL;
-    zval *val = zend_hash_str_find(Z_ARRVAL_P(server), key, strlen(key));
-    if (!val || Z_TYPE_P(val) != IS_STRING) return NULL;
-    return Z_STR_P(val);
+    if (Z_TYPE_P(server) == IS_ARRAY) {
+        val = zend_hash_str_find(Z_ARRVAL_P(server), key, strlen(key));
+        if (val && Z_TYPE_P(val) == IS_STRING) {
+            return Z_STR_P(val);
+        }
+    }
+    /* CLI (and any script that rebuilt $_SERVER): the populated copy
+     * lives in the global symbol table, while http_globals can hold a
+     * separate empty array.  On web SAPIs both point at the same array,
+     * so the fallback is a no-op there. */
+    zval *sym = zend_hash_str_find(&EG(symbol_table), "_SERVER",
+                                   sizeof("_SERVER") - 1);
+    if (sym && Z_TYPE_P(sym) == IS_ARRAY &&
+        (Z_TYPE_P(server) != IS_ARRAY ||
+         Z_ARRVAL_P(sym) != Z_ARRVAL_P(server))) {
+        val = zend_hash_str_find(Z_ARRVAL_P(sym), key, strlen(key));
+        if (val && Z_TYPE_P(val) == IS_STRING) {
+            return Z_STR_P(val);
+        }
+    }
+    return NULL;
 }
 
 static zend_string *guard_escape(const char *s, size_t len)
@@ -1679,7 +1873,8 @@ static void guard_load_file(const char *path,
                     (klen > 7   && memcmp(t1, "header.", 7) == 0) ||
                     (klen == 10 && memcmp(t1, "user_agent", 10) == 0) ||
                     (klen == 4  && memcmp(t1, "file", 4) == 0) ||
-                    (klen == 14 && memcmp(t1, "backtrace_file", 14) == 0)) {
+                    (klen == 14 && memcmp(t1, "backtrace_file", 14) == 0) ||
+                    (klen == 6  && memcmp(t1, "action", 6) == 0)) {
                     looks_like_field = 1;
                 }
                 if (looks_like_field) {
@@ -1770,6 +1965,25 @@ static void guard_load_file(const char *path,
                     tokens[i], lineno, path);
                 cond_fail = 1;
                 break;
+            }
+            /* Per-rule action: "action=log" downgrades a matching rule to
+             * log-only (staged rollout from log to block_pattern without
+             * gambling the whole ruleset).  "action=block" is the default.
+             * Anything else rejects the line. */
+            if (strncmp(tokens[i], "action=", 7) == 0) {
+                const char *aval = tokens[i] + 7;
+                if (strcmp(aval, "log") == 0) {
+                    r->action_log = 1;
+                } else if (strcmp(aval, "block") == 0) {
+                    r->action_log = 0;
+                } else {
+                    php_error_docref(NULL, E_WARNING,
+                        "guard: unknown action '%s' on line %d of %s "
+                        "(supported: log, block); rule ignored",
+                        aval, lineno, path);
+                    cond_fail = 1;
+                }
+                continue;
             }
             if (guard_parse_condition(tokens[i], r, lineno, path) != 0) {
                 cond_fail = 1;
@@ -1892,6 +2106,15 @@ static void guard_load_rules(void)
     guard_load_file(GUARD_G(rules_file),     &rules,     &rules_count,     &rules_cap);
     guard_load_file(GUARD_G(whitelist_file), &whitelist, &whitelist_count, &whitelist_cap);
     guard_update_need_flags();
+
+    guard_include_rules_present = 0;
+    for (int i = 0; i < rules_count; i++) {
+        if (strcmp(rules[i].function_name, "include") == 0) {
+            guard_include_rules_present = 1;
+            break;
+        }
+    }
+
     guard_build_hash();
     GUARD_UNLOCK();
 }
@@ -1987,6 +2210,8 @@ static int guard_check_block(const char *func_name, const char *args_str,
     }
 
     int blocked = 0;
+    char *log_rule = NULL;   /* first matched action=log rule text */
+
     if (by_func_hash_valid) {
         rule_indices *ri = zend_hash_str_find_ptr(&by_func_hash,
                                                   func_name, strlen(func_name));
@@ -1996,6 +2221,14 @@ static int guard_check_block(const char *func_name, const char *args_str,
                 if (idx < 0 || idx >= rules_count) continue;
                 guard_rule *r = &rules[idx];
                 if (guard_rule_matches(r, args_str, ctx)) {
+                    if (r->action_log) {
+                        if (!log_rule) {
+                            log_rule = strdup(r->pattern ?
+                                              r->pattern : "");
+                        }
+                        continue;   /* fail-safe: keep scanning; a matching
+                                     * blocking rule still blocks below. */
+                    }
                     guard_rule_set(matched_rule, r->pattern);
                     blocked = 1;
                     break;
@@ -2009,11 +2242,28 @@ static int guard_check_block(const char *func_name, const char *args_str,
                  continue;
              }
             if (guard_rule_matches(&rules[i], args_str, ctx)) {
+                if (rules[i].action_log) {
+                    if (!log_rule) {
+                        log_rule = strdup(rules[i].pattern ?
+                                          rules[i].pattern : "");
+                    }
+                    continue;       /* same fail-safe ordering */
+                }
                 guard_rule_set(matched_rule, rules[i].pattern);
                 blocked = 1;
                 break;
             }
         }
+    }
+
+    /* action=log downgrades only when nothing blocking matched: a
+     * blocking rule wins regardless of file order.  The matched log
+     * rule's text is reported so the operator sees the staged decision. */
+    if (!blocked && log_rule) {
+        guard_rule_set(matched_rule, log_rule);
+    }
+    if (log_rule) {
+        free(log_rule);
     }
     GUARD_UNLOCK();
     return blocked;
@@ -2052,6 +2302,156 @@ static void ensure_server_loaded(void)
     zend_is_auto_global(k);
     zend_string_release(k);
 }
+
+/* --------------------------------------------------------------------- */
+/* Request-variable capture for BLOCK lines (guard.log_request_vars)      */
+/* --------------------------------------------------------------------- */
+
+static void guard_ensure_request_vars(void)
+{
+    static const char *names[] = { "_GET", "_POST", "_COOKIE" };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        zend_string *k = zend_string_init(names[i], strlen(names[i]), 0);
+        zend_is_auto_global(k);
+        zend_string_release(k);
+    }
+}
+
+/* Fail-safe key test: a key longer than the buffer (or containing a
+ * secret-looking word after lowercasing) is treated as secret. */
+static zend_bool guard_key_is_secret(const char *key, size_t len)
+{
+    static const char *words[] = {
+        "password", "passwd", "pwd", "pass", "secret", "token",
+        "apikey", "api_key", "auth", "authorization", "credential",
+        "private", NULL
+    };
+    char lc[256];
+
+    if (len == 0 || len >= sizeof(lc)) {
+        return 1;                      /* too long to inspect: redact */
+    }
+    for (size_t i = 0; i < len; i++) {
+        lc[i] = (char)tolower((unsigned char)key[i]);
+    }
+    lc[len] = '\0';
+    for (int i = 0; words[i]; i++) {
+        if (strstr(lc, words[i]) != NULL) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void guard_append_request_vars(smart_str *out)
+{
+    static const struct { const char *label; int track; } tracks[] = {
+        { "GET",    TRACK_VARS_GET },
+        { "POST",   TRACK_VARS_POST },
+        { "COOKIE", TRACK_VARS_COOKIE },
+    };
+    zend_bool any = 0;
+
+    guard_ensure_request_vars();
+
+    for (size_t t = 0; t < sizeof(tracks) / sizeof(tracks[0]); t++) {
+        /* Two sources, one pick: the global symbol table entry (what
+         * userland code actually sees — always current, including CLI
+         * tests and any script that rebuilt a superglobal), falling
+         * back to PG(http_globals) (where the SAPI parses request data
+         * into).  On web SAPIs both point at the same array. */
+        char symname[8];
+        snprintf(symname, sizeof(symname), "_%s", tracks[t].label);
+        zval *g = zend_hash_str_find(&EG(symbol_table), symname,
+                                     strlen(symname));
+        if (!g || Z_TYPE_P(g) != IS_ARRAY ||
+            zend_hash_num_elements(Z_ARRVAL_P(g)) == 0) {
+            g = &PG(http_globals)[tracks[t].track];
+        }
+        if (!g || Z_TYPE_P(g) != IS_ARRAY ||
+            zend_hash_num_elements(Z_ARRVAL_P(g)) == 0) {
+            continue;
+        }
+        if (any) {
+            smart_str_appendc(out, ' ');
+        }
+        any = 1;
+        smart_str_appendl(out, tracks[t].label, strlen(tracks[t].label));
+        smart_str_appendc(out, '[');
+
+        zend_string *k;
+        zval *v;
+        int n = 0;
+        ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(g), k, v) {
+            if (n > 0) {
+                smart_str_appendl(out, ", ", 2);
+            }
+            if (n >= 16) {
+                smart_str_appendl(out, "...", 3);
+                break;
+            }
+            ZVAL_DEREF(v);
+            if (k && guard_key_is_secret(ZSTR_VAL(k), ZSTR_LEN(k))) {
+                smart_str_append(out, k);
+                smart_str_appendl(out, "=***", 4);
+            } else {
+                if (k) {
+                    smart_str_append(out, k);
+                    smart_str_appendc(out, '=');
+                }
+                switch (Z_TYPE_P(v)) {
+                    case IS_STRING:
+                        smart_str_append(out, Z_STR_P(v));
+                        break;
+                    case IS_LONG:
+                        smart_str_append_long(out, Z_LVAL_P(v));
+                        break;
+                    case IS_DOUBLE:
+                        guard_append_double(out, Z_DVAL_P(v),
+                                            (int) PG(serialize_precision), 1);
+                        break;
+                    case IS_TRUE:
+                        smart_str_appendl(out, "true", 4);
+                        break;
+                    case IS_FALSE:
+                        smart_str_appendl(out, "false", 5);
+                        break;
+                    case IS_NULL:
+                        smart_str_appendl(out, "null", 4);
+                        break;
+                    default:
+                        smart_str_appendl(out, "<value>", 7);
+                        break;
+                }
+            }
+            n++;
+        } ZEND_HASH_FOREACH_END();
+        smart_str_appendc(out, ']');
+    }
+}
+
+/* --------------------------------------------------------------------- */
+/* Cached log streams (guard_log_get)                                     */
+/*                                                                       */
+/* guard_open_log() + fclose() per written line costs open+fstat+write-   */
+/* close (>= 3 syscalls + a new descriptor per line).  The fd is cached   */
+/* per log path instead, and revalidated against the path's identity      */
+/* (dev, ino) at most once per second so rotation styles are picked up:   */
+/*   - logrotate "create": new inode -> detected within ~1 s, reopened.   */
+/*   - copytruncate: same inode, size reset -> the per-write fstat size   */
+/*     cap resumes writes immediately.                                   */
+/* Writes between a rename and the next revalidation land in the         */
+/* already-rotated file (data preserved, just in the old file).          */
+/* --------------------------------------------------------------------- */
+
+typedef struct {
+    FILE  *fp;          /* cached append stream, or NULL */
+    char  *path;        /* malloc'd copy of the path fp belongs to */
+    time_t last_check;  /* when the path identity was last verified */
+} guard_log_cache;
+
+static guard_log_cache guard_log_caches[2] = {{0, NULL, 0}, {0, NULL, 0}};
+/* index 0: guard.log_file, index 1: guard.allow_log_file */
 
 static FILE *guard_open_log(const char *path)
 {
@@ -2108,6 +2508,90 @@ static FILE *guard_open_log(const char *path)
         close(fd);
     }
     return fp;
+}
+
+/* Fetch the cached append stream for one log path, opening (or
+ * re-opening) as needed.  Caller must hold GUARD_LOG_LOCK().  Returns
+ * NULL when this write must be skipped (unwritable, oversized, or the
+ * path is empty/relative). */
+static FILE *guard_log_get(const char *path, guard_log_cache *cache)
+{
+    if (!path || !*path || path[0] != '/') {
+        return NULL;
+    }
+
+    zend_bool same = cache->path && strcmp(cache->path, path) == 0;
+
+    if (!same || !cache->fp) {
+        /* Different path (allow-log switched by policy), first use, or
+         * the previous open failed: (re)open and remember it. */
+        if (cache->fp) {
+            fclose(cache->fp);
+            cache->fp = NULL;
+        }
+        char *copy = strdup(path);
+        if (!copy) {
+            return NULL;                 /* OOM: skip the write */
+        }
+        free(cache->path);
+        cache->path = copy;
+        /* One failed open keeps fp NULL; the next write retries (the
+         * one-shot warning inside guard_open_log still applies). */
+        cache->fp = guard_open_log(path);
+        cache->last_check = time(NULL);
+        return cache->fp;
+    }
+
+    /* Same path: verify rotation at most once per second. */
+    time_t now = time(NULL);
+    if (now != cache->last_check) {
+        cache->last_check = now;
+        struct stat st_path, st_fd;
+        int fd = fileno(cache->fp);
+        if (stat(path, &st_path) == 0 && fstat(fd, &st_fd) == 0 &&
+            (st_path.st_dev != st_fd.st_dev ||
+             st_path.st_ino != st_fd.st_ino)) {
+            /* Rotated with a new file in place: reopen. */
+            fclose(cache->fp);
+            cache->fp = guard_open_log(path);
+        }
+    }
+
+    /* Per-write size cap (same semantics as the per-line open, one
+     * fstat, no open/close).  The fd is kept: rotation is detected by
+     * the 1 s identity check above. */
+    if (GUARD_G(max_log_size) > 0) {
+        struct stat st_fd;
+        int fd = fileno(cache->fp);
+        if (fstat(fd, &st_fd) == 0 && S_ISREG(st_fd.st_mode) &&
+            st_fd.st_size > (off_t)GUARD_G(max_log_size)) {
+            static zend_bool warned = 0;
+            if (!warned) {
+                warned = 1;
+                php_error_docref(NULL, E_WARNING,
+                    "guard: log file '%s' size %lld exceeds guard.max_log_size "
+                    "(%lld); skipping writes until the file is rotated",
+                    path, (long long)st_fd.st_size,
+                    (long long)GUARD_G(max_log_size));
+            }
+            return NULL;
+        }
+    }
+
+    return cache->fp;
+}
+
+static void guard_log_close_caches(void)
+{
+    for (int i = 0; i < 2; i++) {
+        if (guard_log_caches[i].fp) {
+            fclose(guard_log_caches[i].fp);
+            guard_log_caches[i].fp = NULL;
+        }
+        free(guard_log_caches[i].path);
+        guard_log_caches[i].path = NULL;
+        guard_log_caches[i].last_check = 0;
+    }
 }
 
 /* --------------------------------------------------------------------- */
@@ -2259,6 +2743,51 @@ static void guard_append_cli_context(smart_str *out)
     if (parent) zend_string_release(parent);
 }
 
+/* --------------------------------------------------------------------- */
+/* Syslog channel (guard.log_channel = syslog|both)                       */
+/*                                                                       */
+/* BLOCK events are additionally written to syslog (facility LOG_AUTH,    */
+/* ident "php-guard", LOG_PID) — one bounded line.  Lands in             */
+/* journald/auth.log where journalctl and existing monitoring infra see  */
+/* them, and where the shipped fail2ban filter can match them.           */
+/* --------------------------------------------------------------------- */
+
+static void guard_syslog_emit(const char *func_name, const char *args_str,
+                              const char *rule_str, const char *reqid,
+                              zend_string *ip, zend_string *uri)
+{
+    static zend_bool opened = 0;
+
+    /* Bounded, newline-free excerpt of the call arguments. */
+    char a[257];
+    size_t n = 0;
+    const char *p = args_str;
+    while (*p && n < sizeof(a) - 8) {
+        a[n++] = (*p == '\n' || *p == '\r' || *p == '\t') ? ' ' : *p;
+        p++;
+    }
+    if (*p) {
+        memcpy(a + n, "...", 4);
+        n += 4;
+    } else {
+        a[n] = '\0';
+    }
+
+    if (!opened) {
+        opened = 1;
+        openlog("php-guard", LOG_PID, LOG_AUTH);
+    }
+
+    syslog(LOG_WARNING,
+           "BLOCK func=%s rule=%s ip=%s uri=%s reqid=%s args=%.240s",
+           (func_name && *func_name) ? func_name : "-",
+           (rule_str && *rule_str) ? rule_str : "-",
+           (ip && ZSTR_LEN(ip)) ? ZSTR_VAL(ip) : "-",
+           (uri && ZSTR_LEN(uri)) ? ZSTR_VAL(uri) : "-",
+           (reqid && *reqid) ? reqid : "-",
+           a);
+}
+
 static void guard_write_log(
     const char *path,
     const char *action,
@@ -2270,8 +2799,17 @@ static void guard_write_log(
     uint32_t alt_line
 )
 {
-    if (!path || !*path) {
-        return;
+    const zend_bool do_file =
+        GUARD_G(log_channel) != GUARD_LOG_CHANNEL_SYSLOG;
+    const zend_bool do_syslog =
+        GUARD_G(log_channel) != GUARD_LOG_CHANNEL_FILE &&
+        action && strcmp(action, "BLOCK") == 0;
+
+    if (!do_file && !do_syslog) {
+        return;                   /* syslog-only channel: non-BLOCK line */
+    }
+    if (do_file && (!path || !*path)) {
+        return;                   /* nothing writable to do */
     }
 
     const char *action_str = action;
@@ -2298,6 +2836,10 @@ static void guard_write_log(
     zend_string *uri  = guard_escape_server_var("REQUEST_URI");
     zend_string *meth = guard_escape_server_var("REQUEST_METHOD");
     zend_string *ua   = guard_escape_server_var("HTTP_USER_AGENT");
+    /* Referer — frequently the entry point of the exploit chain (the
+     * page that linked to the webshell).  Trailing tab field, so the
+     * pipe-field count (and every existing parser) is unchanged. */
+    zend_string *ref  = guard_escape_server_var("HTTP_REFERER");
 
     const char *file = alt_file ? alt_file : "(unknown)";
     uint32_t line    = alt_line;
@@ -2327,15 +2869,26 @@ static void guard_write_log(
                                             rule_str ? strlen(rule_str) : 0);
 
     smart_str bt = {0};
-    if (GUARD_G(backtrace)) {
-        /* Frame list keeps its historic semantics: only on BLOCK. */
-        if (action_str && strcmp(action_str, "BLOCK") == 0) {
+    {
+        zend_bool is_block =
+            action_str && strcmp(action_str, "BLOCK") == 0;
+        zend_bool is_trunc =
+            action_str && strcmp(action_str, "TRUNCATED") == 0;
+
+        /* Frame list: on BLOCK when guard.backtrace=1 (historic
+         * semantics), and on EVERY logged line when
+         * guard.backtrace_log=1 — including LOG and ALLOW, so an
+         * operator hunting a webshell in the default mode=log sees the
+         * include chain that led to the call. */
+        if (!is_trunc &&
+            ((GUARD_G(backtrace) && is_block) || GUARD_G(backtrace_log))) {
             guard_format_backtrace(&bt);
         }
-        /* For CLI, always append `[cli:user=…,script=…,parent=…]`
-         * so a console invocation is not just a bare `func@file:line`
-         * (or an empty column for LOG/ALLOW). */
-        if (guard_is_cli_sapi()) {
+        /* For CLI, append `[cli:user=…,script=…,parent=…]` so a console
+         * invocation is not just a bare `func@file:line` (or an empty
+         * column for LOG/ALLOW). */
+        if ((GUARD_G(backtrace) || GUARD_G(backtrace_log)) &&
+            guard_is_cli_sapi()) {
             if (bt.s && ZSTR_LEN(bt.s) > 0) {
                 smart_str_appendl(&bt, " >> ", 4);
             }
@@ -2349,11 +2902,19 @@ static void guard_write_log(
         }
     }
 
-    time_t now = time(NULL);
+    /* ISO-8601 UTC with millisecond precision: unambiguous correlation
+     * with access logs / journald / the notifier, and bursts inside one
+     * second stay orderable across workers (host uniqueness comes from
+     * the request_id). */
+    struct timespec tsnow;
+    clock_gettime(CLOCK_REALTIME, &tsnow);
     struct tm tm_buf;
-    localtime_r(&now, &tm_buf);
+    gmtime_r(&tsnow.tv_sec, &tm_buf);
     char tb[64];
-    strftime(tb, sizeof(tb), "%Y-%m-%d %H:%M:%S", &tm_buf);
+    snprintf(tb, sizeof(tb), "%04d-%02d-%02dT%02d:%02d:%02d.%03ldZ",
+             tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
+             tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec,
+             (long)(tsnow.tv_nsec / 1000000));
 
     /* Hold a reference to request_id for the duration of fprintf so it
      * cannot be released by shutdown paths while the line is being built. */
@@ -2364,13 +2925,50 @@ static void guard_write_log(
     const char *reqid = (reqid_z && ZSTR_VAL(reqid_z)) ? ZSTR_VAL(reqid_z) : "-";
 
     pid_t pid = getpid();
-    FILE *fp = guard_open_log(path);
+
+    /* Cache selection: slot 0 for the main log, slot 1 for the
+     * allow-log (the policy-switchable path). */
+    guard_log_cache *cache =
+        (path == GUARD_G(allow_log_file)) ? &guard_log_caches[1]
+                                          : &guard_log_caches[0];
+
+    /* Request-variable capture: BLOCK lines only.  Bounded by
+     * guard.max_arg_length with an explicit truncation marker;
+     * secret-looking keys are redacted before escaping. */
+    zend_string *vars_field = NULL;
+    if (GUARD_G(log_request_vars) && action_str &&
+        strcmp(action_str, "BLOCK") == 0) {
+        smart_str v = {0};
+        guard_append_request_vars(&v);
+        smart_str_0(&v);
+        if (v.s && ZSTR_LEN(v.s) > 0) {
+            const char *raw = ZSTR_VAL(v.s);
+            size_t rawlen = ZSTR_LEN(v.s);
+            char *capped = NULL;
+            if (guard_args_oversize(rawlen)) {
+                capped = guard_cap_args(raw, rawlen);
+                if (capped) {
+                    raw = capped;
+                }
+            }
+            vars_field = guard_escape(raw, strlen(raw));
+            if (capped) {
+                free(capped);
+            }
+        }
+        if (v.s) {
+            zend_string_release(v.s);
+        }
+    }
+
+    if (do_file) {
+    GUARD_LOG_LOCK();
+    FILE *fp = guard_log_get(path, cache);
     if (fp) {
-        GUARD_LOG_LOCK();
         flock(fileno(fp), LOCK_EX);
 
         fprintf(fp,
-            "[%s] | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s:%u | %s\t%s\t%s\n",
+            "[%s] | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s:%u | %s\t%s\t%s\t%s\t%s\n",
             tb,
             (int)pid,
             reqid,
@@ -2385,18 +2983,31 @@ static void guard_write_log(
             line,
             (action_str && *action_str) ? action_str : "-",
             ZSTR_VAL(rule_esc),
-            (bt.s && ZSTR_VAL(bt.s)) ? ZSTR_VAL(bt.s) : ""
+            (bt.s && ZSTR_VAL(bt.s)) ? ZSTR_VAL(bt.s) : "",
+            vars_field ? ZSTR_VAL(vars_field) : "",
+            ref ? ZSTR_VAL(ref) : ""
         );
 
+        /* The stream is cached across requests: flush inside the lock so
+         * the complete line reaches the file while the flock is held
+         * (the previous open-per-line code flushed via fclose). */
+        fflush(fp);
         flock(fileno(fp), LOCK_UN);
-        GUARD_LOG_UNLOCK();
-        fclose(fp);
+    }
+    GUARD_LOG_UNLOCK();
+    }
+
+    if (do_syslog) {
+        guard_syslog_emit(func_name, args_str, rule_str, reqid, ip, uri);
     }
 
     zend_string_release(esc);
     zend_string_release(rule_esc);
     if (bt.s) {
         zend_string_release(bt.s);
+    }
+    if (vars_field) {
+        zend_string_release(vars_field);
     }
     if (reqid_z) {
         zend_string_release(reqid_z);
@@ -2410,6 +3021,7 @@ static void guard_write_log(
     if (uri)  zend_string_release(uri);
     if (meth) zend_string_release(meth);
     if (ua)   zend_string_release(ua);
+    if (ref)  zend_string_release(ref);
 }
 
 static const char *guard_action_for(int block)
@@ -2421,8 +3033,23 @@ static const char *guard_action_for(int block)
 }
 
 typedef void (*zif_handler)(INTERNAL_FUNCTION_PARAMETERS);
-static zif_handler  orig_handlers[10];
-static const char  *hooked_names[10];
+#define GUARD_HOOK_EXEC          0
+#define GUARD_HOOK_SYSTEM        1
+#define GUARD_HOOK_SHELL_EXEC    2
+#define GUARD_HOOK_PASSTHRU     3
+#define GUARD_HOOK_PROC_OPEN    4
+#define GUARD_HOOK_POPEN         5
+#define GUARD_HOOK_PCNTL_EXEC    6
+#define GUARD_HOOK_PUTENV        7
+#define GUARD_HOOK_DL            8
+#define GUARD_HOOK_ASSERT        9
+#define GUARD_HOOK_MAIL          10
+#define GUARD_HOOK_MB_SEND_MAIL  11
+#define GUARD_HOOK_ERROR_LOG     12
+#define GUARD_HOOK_COUNT         13
+
+static zif_handler  orig_handlers[GUARD_HOOK_COUNT];
+static const char  *hooked_names[GUARD_HOOK_COUNT];
 
 static int guard_is_shell_func(const char *fn)
 {
@@ -2563,7 +3190,14 @@ static void guard_append_shell_normalized(smart_str *out,
 
 /* Bounded rendering of array arguments so proc_open(['/bin/sh','-c',$cmd])
  * and pcntl_exec argv become visible to rules. Depth and element caps
- * prevent reintroducing unbounded capture. */
+ * prevent reintroducing unbounded capture.
+ *
+ * String-keyed elements render as "key=value" so the environment maps of
+ * proc_open($cmd, $spec, $pipes, $cwd, ['LD_PRELOAD' => $evil]) and
+ * pcntl_exec() become visible to rules and to the log: previously only the
+ * values were shown, so the LD_PRELOAD/LD_LIBRARY_PATH variable NAME lived
+ * in the key and was never matchable.  Numeric keys (argv-style) keep the
+ * plain value. */
 static void guard_append_array_summary(smart_str *out, HashTable *ht, int depth)
 {
     if (depth > 1 || zend_hash_num_elements(ht) == 0) {
@@ -2572,14 +3206,19 @@ static void guard_append_array_summary(smart_str *out, HashTable *ht, int depth)
     }
     smart_str_appendc(out, '[');
     int n = 0;
+    zend_string *k;
     zval *el;
-    ZEND_HASH_FOREACH_VAL(ht, el) {
+    ZEND_HASH_FOREACH_STR_KEY_VAL(ht, k, el) {
         if (n > 0) smart_str_appendl(out, " ", 1);
         if (n >= 8) {
             smart_str_appendl(out, "...", 3);
             break;
         }
         ZVAL_DEREF(el);
+        if (k) {
+            smart_str_append(out, k);
+            smart_str_appendc(out, '=');
+        }
         switch (Z_TYPE_P(el)) {
             case IS_STRING:
                 smart_str_append(out, Z_STR_P(el));
@@ -2602,11 +3241,20 @@ static void guard_append_array_summary(smart_str *out, HashTable *ht, int depth)
 static void guard_hook_generic(
     INTERNAL_FUNCTION_PARAMETERS,
     const char *func_name,
-    zif_handler orig_handler
+    zif_handler orig_handler,
+    int logonly
 )
 {
     if (GUARD_G(mode) == GUARD_MODE_DISABLED ||
         GUARD_G(mode) == GUARD_MODE_NONE) {
+        orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        return;
+    }
+
+    /* Log-only hooks (error_log visibility): when disabled they cost one
+     * boolean check and nothing else.  When enabled the call is recorded
+     * but never blocked and never rule-checked. */
+    if (logonly && !GUARD_G(error_log_hook)) {
         orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
@@ -2672,6 +3320,20 @@ static void guard_hook_generic(
         }
     }
 
+    if (logonly) {
+        /* Visibility only: record the call and pass it through untouched. */
+        guard_write_log(GUARD_G(log_file), "LOG", "", func_name,
+                        args_str, execute_data, NULL, 0);
+        if (args.s) {
+            zend_string_release(args.s);
+        }
+        if (capped) {
+            free(capped);
+        }
+        orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        return;
+    }
+
     /* One call context per hook invocation: shared by the raw-args and
      * shell-normalized checks so headers/backtrace are built once. */
     guard_match_ctx ctx;
@@ -2681,7 +3343,12 @@ static void guard_hook_generic(
     char *rule = NULL;
     int block = guard_check_block(func_name, args_str, &rule, &ctx);
 
-    if (!block && args.s && guard_is_shell_func(func_name)) {
+    /* Shell normalization exists only to defeat obfuscation for the rule
+     * engine.  In log mode nothing is ever blocked (the normalized copy
+     * would be discarded) and in block_all mode rules are never evaluated
+     * at all, so the pass is skipped outside block_pattern. */
+    if (!block && args.s && guard_is_shell_func(func_name) &&
+        GUARD_G(mode) == GUARD_MODE_BLOCK_PATTERN) {
         smart_str norm = {0};
         guard_append_shell_normalized(&norm, args_str, strlen(args_str));
         smart_str_0(&norm);
@@ -2757,19 +3424,165 @@ static void guard_hook_generic(
 #define DEFINE_HOOK(name, idx) \
     static void hook_##name(INTERNAL_FUNCTION_PARAMETERS) { \
         guard_hook_generic(INTERNAL_FUNCTION_PARAM_PASSTHRU, \
-                              #name, orig_handlers[idx]); \
+                              #name, orig_handlers[idx], 0); \
     }
 
-DEFINE_HOOK(exec,        0)
-DEFINE_HOOK(system,      1)
-DEFINE_HOOK(shell_exec,  2)
-DEFINE_HOOK(passthru,    3)
-DEFINE_HOOK(proc_open,   4)
-DEFINE_HOOK(popen,       5)
-DEFINE_HOOK(pcntl_exec,  6)
-DEFINE_HOOK(putenv,      7)
-DEFINE_HOOK(dl,          8)
-DEFINE_HOOK(assert,      9)
+/* --------------------------------------------------------------------- */
+/* Log-only include/require visibility (guard.include_hook=1)             */
+/* --------------------------------------------------------------------- */
+
+/* zend_file_handle::filename became zend_string * in PHP 8.1. */
+static const char *guard_fh_filename(zend_file_handle *fh)
+{
+#if PHP_VERSION_ID >= 80100
+    return fh->filename ? ZSTR_VAL(fh->filename) : NULL;
+#else
+    return fh->filename;
+#endif
+}
+
+static zend_op_array *(*orig_compile_file)(zend_file_handle *, int) = NULL;
+
+/* Built-in suspicious-path indicators for include/require.  Cheap strstr
+ * prefilter: a scheme marker (php://, data://, phar://, zip://, http:// …)
+ * or a short-lived filesystem location commonly used to stage webshells.
+ * When include rules exist the full rule set also runs; without include
+ * rules the indicator alone is logged (rule text "(<indicator>)"). */
+static const char *guard_include_indicators[] = {
+    "://",       /* php://input, php://filter, data://, phar://, zip://, http:// ... */
+    "/tmp/",
+    "/dev/shm",
+    "/proc/",
+};
+#define GUARD_INCLUDE_INDICATORS     (sizeof(guard_include_indicators) / sizeof(guard_include_indicators[0]))
+
+static const char *guard_include_indicator(const char *path)
+{
+    for (size_t i = 0; i < GUARD_INCLUDE_INDICATORS; i++) {
+        if (strstr(path, guard_include_indicators[i]) != NULL) {
+            return guard_include_indicators[i];
+        }
+    }
+    return NULL;
+}
+
+/* Evaluate the rules named "include" against the included path.
+ * Returns a malloc'd copy of the matched rule text (caller frees), or
+ * NULL when no include rule matches.  Log-only by construction: this is
+ * never used for a block decision. */
+static char *guard_include_rule_match(const char *path,
+                                      guard_match_ctx *ctx)
+{
+    GUARD_LOCK();
+    for (int i = 0; i < rules_count; i++) {
+        guard_rule *r = &rules[i];
+        if (strcmp(r->function_name, "include") != 0) {
+            continue;
+        }
+        if (guard_rule_matches(r, path, ctx)) {
+            char *copy = strdup(r->pattern ? r->pattern : "");
+            GUARD_UNLOCK();
+            return copy;
+        }
+    }
+    GUARD_UNLOCK();
+    return NULL;
+}
+
+/* The "file" column for an include log line: the file doing the include,
+ * walked from the executor (the include opcode runs in the includer's
+ * frame).  NULL for the primary script, where the included path itself
+ * is used. */
+static const char *guard_includer_file(void)
+{
+    zend_execute_data *ex = EG(current_execute_data);
+    while (ex) {
+        if (ex->func && ex->func->type == ZEND_USER_FUNCTION &&
+            ex->func->op_array.filename) {
+            return ZSTR_VAL(ex->func->op_array.filename);
+        }
+        ex = ex->prev_execute_data;
+    }
+    return NULL;
+}
+
+static zend_op_array *guard_compile_file(zend_file_handle *handle, int type)
+{
+    if (!GUARD_G(include_hook) || GUARD_G(mode) == GUARD_MODE_NONE) {
+        return orig_compile_file(handle, type);
+    }
+
+    const char *fn = guard_fh_filename(handle);
+    if (fn && *fn) {
+        const char *indicator = guard_include_indicator(fn);
+        const char *alt_file = guard_includer_file();
+        char *rule = NULL;
+
+        if (guard_include_rules_present) {
+            guard_match_ctx ctx;
+            guard_ctx_init(&ctx, NULL, alt_file ? alt_file : fn);
+            rule = guard_include_rule_match(fn, &ctx);
+        }
+
+        /* Log-only visibility: the indicator, a matching include rule,
+         * or both when rules are present. */
+        if (indicator || rule) {
+            char rulebuf[64];
+            const char *rule_str;
+            if (rule) {
+                rule_str = rule;
+            } else {
+                snprintf(rulebuf, sizeof(rulebuf), "(include_indicator:%s)",
+                         indicator);
+                rule_str = rulebuf;
+            }
+            guard_write_log(GUARD_G(log_file), "LOG", rule_str, "include",
+                            fn, NULL, alt_file, 0);
+        }
+        if (rule) {
+            free(rule);
+        }
+    }
+
+    return orig_compile_file(handle, type);
+}
+
+/* Log-only hook: error_log() visibility (guard.error_log_hook=1). */
+static void hook_error_log(INTERNAL_FUNCTION_PARAMETERS)
+{
+    guard_hook_generic(INTERNAL_FUNCTION_PARAM_PASSTHRU, "error_log",
+                      orig_handlers[GUARD_HOOK_ERROR_LOG], 1);
+}
+
+DEFINE_HOOK(exec,         GUARD_HOOK_EXEC)
+DEFINE_HOOK(system,       GUARD_HOOK_SYSTEM)
+DEFINE_HOOK(shell_exec,   GUARD_HOOK_SHELL_EXEC)
+DEFINE_HOOK(passthru,     GUARD_HOOK_PASSTHRU)
+DEFINE_HOOK(proc_open,    GUARD_HOOK_PROC_OPEN)
+DEFINE_HOOK(popen,        GUARD_HOOK_POPEN)
+DEFINE_HOOK(pcntl_exec,   GUARD_HOOK_PCNTL_EXEC)
+DEFINE_HOOK(putenv,       GUARD_HOOK_PUTENV)
+DEFINE_HOOK(dl,           GUARD_HOOK_DL)
+DEFINE_HOOK(assert,       GUARD_HOOK_ASSERT)
+DEFINE_HOOK(mail,         GUARD_HOOK_MAIL)
+DEFINE_HOOK(mb_send_mail, GUARD_HOOK_MB_SEND_MAIL)
+
+/* Hook one internal function by name. Returns 1 when the hook was
+ * installed, 0 when the function is absent (e.g. mb_send_mail before the
+ * mbstring module is loaded) or not an internal function. */
+static int guard_hook_function(const char *name, zif_handler hook,
+                               int slot)
+{
+    zend_function *func = zend_hash_str_find_ptr(CG(function_table),
+                                                 name, strlen(name));
+    if (!func || func->type != ZEND_INTERNAL_FUNCTION) {
+        return 0;
+    }
+    orig_handlers[slot] = func->internal_function.handler;
+    hooked_names[slot]  = name;
+    func->internal_function.handler = hook;
+    return 1;
+}
 
 #if PHP_VERSION_ID < 80000
 static zend_op_array *guard_compile_string(zval *source_string, char *filename)
@@ -2992,6 +3805,28 @@ static PHP_INI_MH(OnUpdateMode)
     return SUCCESS;
 }
 
+static PHP_INI_MH(OnUpdateLogChannel)
+{
+    if (!new_value || ZSTR_LEN(new_value) == 0) {
+        return SUCCESS;
+    }
+    const char *v = ZSTR_VAL(new_value);
+
+    if (strcasecmp(v, "file") == 0) {
+        GUARD_G(log_channel) = GUARD_LOG_CHANNEL_FILE;
+    } else if (strcasecmp(v, "syslog") == 0) {
+        GUARD_G(log_channel) = GUARD_LOG_CHANNEL_SYSLOG;
+    } else if (strcasecmp(v, "both") == 0) {
+        GUARD_G(log_channel) = GUARD_LOG_CHANNEL_BOTH;
+    } else {
+        php_error_docref(NULL, E_WARNING,
+            "guard.log_channel: invalid value '%s'; keeping 'file'", v);
+        GUARD_G(log_channel) = GUARD_LOG_CHANNEL_FILE;
+        return FAILURE;
+    }
+    return SUCCESS;
+}
+
 static PHP_INI_MH(OnUpdateEmptyRulesAction)
 {
     if (!new_value || ZSTR_LEN(new_value) == 0) {
@@ -3049,12 +3884,11 @@ static void guard_check_uncovered_sinks(void)
             "mail()/sendmail and the LD_PRELOAD surface.");
     }
 
-    /* mail() compiles to /usr/sbin/sendmail. The 5th parameter is a classic
-     * argument-injection vector. Not currently hooked. */
-    php_error_docref(NULL, E_WARNING,
-        "guard: mail() is not hooked; its 5th parameter (additional_parameters) "
-        "is a known sendmail argument-injection vector. Consider blocking "
-        "or carefully validating calls to mail().");
+    /* mail() and mb_send_mail() are hooked (their 5th parameter is the
+     * classic sendmail argument-injection vector and the receiver of the
+     * putenv()/LD_PRELOAD chain).  error_log() is NOT hooked: it is too
+     * commonly used for ordinary diagnostics to be on the blockable hook
+     * list. */
 
     if (GUARD_G(mode) != GUARD_MODE_BLOCK_PATTERN) {
         return;
@@ -3083,48 +3917,65 @@ static void guard_check_uncovered_sinks(void)
 PHP_MINIT_FUNCTION(guard)
 {
     REGISTER_INI_ENTRIES();
+
+    /* Capture the INI base values of mode/allow_log_file (see the comment
+     * on the statics above).  Both are PHP_INI_SYSTEM, so they are final
+     * at this point and immutable for the lifetime of the process. */
+    guard_base_mode = GUARD_G(mode);
+    guard_base_allow_log_file =
+        strdup(GUARD_G(allow_log_file) ? GUARD_G(allow_log_file) : "");
+
     guard_check_uncovered_sinks();
     guard_load_rules();
     guard_load_dir_policies(GUARD_G(policy_dir));
 
-    const char *names[10] = {
+    const char *names[GUARD_HOOK_COUNT] = {
         "exec","system","shell_exec","passthru","proc_open",
-        "popen","pcntl_exec","putenv","dl","assert"
+        "popen","pcntl_exec","putenv","dl","assert","mail","mb_send_mail",
+        "error_log"
     };
-    zif_handler hooks[10] = {
+    zif_handler hooks[GUARD_HOOK_COUNT] = {
         hook_exec, hook_system, hook_shell_exec, hook_passthru, hook_proc_open,
-        hook_popen, hook_pcntl_exec, hook_putenv, hook_dl, hook_assert
+        hook_popen, hook_pcntl_exec, hook_putenv, hook_dl, hook_assert,
+        hook_mail, hook_mb_send_mail, hook_error_log
     };
-    for (int i = 0; i < 10; i++) {
-        zend_function *func = zend_hash_str_find_ptr(
-            CG(function_table), names[i], strlen(names[i]));
-        if (func && func->type == ZEND_INTERNAL_FUNCTION) {
-            orig_handlers[i] = func->internal_function.handler;
-            hooked_names[i]  = names[i];
-            func->internal_function.handler = hooks[i];
-        }
+    for (int i = 0; i < GUARD_HOOK_COUNT; i++) {
+        /* mail() is core and always present.  mb_send_mail() may not be
+         * registered yet when the mbstring module is loaded after guard:
+         * the RINIT below retries the hook until it succeeds. */
+        guard_hook_function(names[i], hooks[i], i);
     }
 
     orig_compile_string = zend_compile_string;
     zend_compile_string = guard_compile_string;
+
+    orig_compile_file = zend_compile_file;
+    zend_compile_file = guard_compile_file;
     return SUCCESS;
 }
 
 PHP_MSHUTDOWN_FUNCTION(guard)
 {
-    const char *names[10] = {
+    const char *names[GUARD_HOOK_COUNT] = {
         "exec","system","shell_exec","passthru","proc_open",
-        "popen","pcntl_exec","putenv","dl","assert"
+        "popen","pcntl_exec","putenv","dl","assert","mail","mb_send_mail",
+        "error_log"
     };
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < GUARD_HOOK_COUNT; i++) {
         zend_function *func = zend_hash_str_find_ptr(
             CG(function_table), names[i], strlen(names[i]));
         if (func && func->type == ZEND_INTERNAL_FUNCTION && orig_handlers[i])
             func->internal_function.handler = orig_handlers[i];
     }
     if (orig_compile_string) zend_compile_string = orig_compile_string;
+    if (orig_compile_file)   zend_compile_file   = orig_compile_file;
+    guard_log_close_caches();
     guard_free_rules();
     guard_free_dir_policies();
+    if (guard_base_allow_log_file) {
+        free(guard_base_allow_log_file);
+        guard_base_allow_log_file = NULL;
+    }
     UNREGISTER_INI_ENTRIES();
     return SUCCESS;
 }
@@ -3134,6 +3985,14 @@ PHP_RINIT_FUNCTION(guard)
 #if defined(ZTS) && PHP_VERSION_ID < 80000
     ZEND_TSRMLS_CACHE_UPDATE();
 #endif
+
+    /* Restore the php.ini base values before the directory policy is
+     * applied: guard_apply_dir_policy() writes GUARD_G(mode) and
+     * GUARD_G(allow_log_file) directly, and without this restore the
+     * most recent matching policy would leak into every later request
+     * served by this worker process. */
+    GUARD_G(mode)           = guard_base_mode;
+    GUARD_G(allow_log_file) = guard_base_allow_log_file;
 
     guard_apply_dir_policy();
 
@@ -3148,29 +4007,44 @@ PHP_RINIT_FUNCTION(guard)
     guard_generate_request_id();
 
     /* Auto-reload when rules or whitelist file mtime changes */
-    static time_t last_rules_mtime = 0;
-    static time_t last_whitelist_mtime = 0;
     struct stat st;
     int need_reload = 0;
 
     const char *rules_path = GUARD_G(rules_file);
     if (rules_path && *rules_path && stat(rules_path, &st) == 0) {
-        if (st.st_mtime != last_rules_mtime) {
+        if ((long long)st.st_mtime !=
+            atomic_load(&guard_last_rules_mtime)) {
             need_reload = 1;
-            last_rules_mtime = st.st_mtime;
+            atomic_store(&guard_last_rules_mtime,
+                         (long long)st.st_mtime);
         }
     }
 
     const char *wl_path = GUARD_G(whitelist_file);
     if (wl_path && *wl_path && stat(wl_path, &st) == 0) {
-        if (st.st_mtime != last_whitelist_mtime) {
+        if ((long long)st.st_mtime !=
+            atomic_load(&guard_last_whitelist_mtime)) {
             need_reload = 1;
-            last_whitelist_mtime = st.st_mtime;
+            atomic_store(&guard_last_whitelist_mtime,
+                         (long long)st.st_mtime);
         }
     }
 
     if (need_reload) {
         guard_load_rules();
+    }
+
+    /* mb_send_mail() is registered by the mbstring module, which may be
+     * loaded after guard.  Retry the hook on every request until the
+     * function exists; orig_handlers[GUARD_HOOK_MB_SEND_MAIL] doubles as
+     * the "already hooked" flag. */
+    if (!orig_handlers[GUARD_HOOK_MB_SEND_MAIL]) {
+        GUARD_LOCK();
+        if (!orig_handlers[GUARD_HOOK_MB_SEND_MAIL]) {
+            guard_hook_function("mb_send_mail", hook_mb_send_mail,
+                                GUARD_HOOK_MB_SEND_MAIL);
+        }
+        GUARD_UNLOCK();
     }
     return SUCCESS;
 }

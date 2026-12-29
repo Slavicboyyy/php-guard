@@ -33,6 +33,7 @@ php-guard intercepts the following internal functions:
 - `exec`, `system`, `shell_exec`, `passthru`
 - `proc_open`, `popen`, `pcntl_exec`
 - `putenv`, `dl`, `assert`
+- `mail`, `mb_send_mail` (5th-parameter sendmail argument injection; `mb_send_mail` is hooked lazily at the first request when mbstring is loaded after guard)
 - `eval()` (via the `zend_compile_string` hook)
 
 For every call it records a detailed log entry. Depending on the configured mode (and any matching directory policy) it can:
@@ -56,12 +57,12 @@ The extension is regularly tested against PHP 8.6 (GA) and 8.7 (git master).
 
 ## Features
 
-- Hooks the listed dangerous functions and `eval()`.
+- Hooks the listed dangerous functions and `eval()`, including `mail()`/`mb_send_mail()` (their 5th parameter is the sendmail argument-injection vector and the receiver of the `putenv()`/`LD_PRELOAD` chain).
 - Three main operating modes plus an explicit `none`/`disabled` state.
 - Directory policies via `policy.d/` (INI-style files that override mode and allow-log per path prefix; longest match wins).
 - Extended rule / whitelist syntax with optional `field=pattern` conditions (`file`, `backtrace_file`, `header`, `header.<Name>`, `user_agent`), glob wildcards and quoted values; ANDed; classic two-token rules fully supported.
 - Shell-normalized rule matching for the process functions (`exec`, `system`, `shell_exec`, `passthru`, `proc_open`, `popen`, `pcntl_exec`): rules are also evaluated against a normalized copy of the arguments (quotes stripped, `\x`/octal and `$'…'` ANSI-C escapes decoded, `${IFS}`/`$IFS` expanded to a space, unquoted newlines/tabs folded).
-- Bounded array rendering: array arguments render as `[elem1 elem2 …]` (strings/ints inlined, up to 8 elements, nesting depth 1) so `proc_open(['/bin/sh','-c',$cmd])` and `pcntl_exec` argv are visible to rules.
+- Bounded array rendering: array arguments render as `[elem1 elem2 …]` (strings/ints inlined, up to 8 elements, nesting depth 1) so `proc_open(['/bin/sh','-c',$cmd])` and `pcntl_exec` argv are visible to rules. String keys render as `key=value`, so env maps like `proc_open($cmd, $spec, $pipes, $cwd, ['LD_PRELOAD' => $path])` are visible to rules (previously the variable name lived in the key and was never matchable).
 - Per-request log line cap (`guard.max_log_lines_per_request`, default 1000); after the cap, one `TRUNCATED` line is emitted and further lines are suppressed for that request.
 - Log file size cap (`guard.max_log_size`, default 104857600 = 100 MiB); writes are skipped with a single warning until the file is rotated.
 - Argument length cap (`guard.max_arg_length`, default 65536 = 64 KiB): bounds the string used for regex matching and logging; in blocking modes an oversize capture is blocked with the synthetic rule `(oversize_args)` (fail closed), and logged captures are truncated with an explicit ` ...[guard:TRUNCATED]` marker.
@@ -127,6 +128,7 @@ sudo apt-get install php8.6-guard
 - Example `rules.conf` into `/etc/php-guard/<version>/rules.conf`
 - Default `whitelist.conf` into `/etc/php-guard/<version>/whitelist.conf` (no active entries — fail-closed)
 - A logrotate snippet into `/etc/logrotate.d/php<version>-guard` (daily, keep 14, compress; edit the `postrotate` hook if you run PHP-FPM)
+- A fail2ban filter into `/etc/fail2ban/filter.d/php<version>-guard.conf` (per-version, like the logrotate snippet; enables banning hosts that produce BLOCK events — see "Syslog channel and fail2ban")
 - postinst enables the module for all SAPIs via `phpenmod`
 - prerm disables it via `phpdismod`
 
@@ -167,11 +169,16 @@ guard.policy_owner=root
 guard.policy_group=root
 guard.mode=log
 guard.backtrace=0
+guard.backtrace_log=0
 guard.empty_rules_action=block
 guard.allow_runtime_reload=0
 guard.max_log_lines_per_request=1000
 guard.max_log_size=104857600
 guard.max_arg_length=65536
+guard.include_hook=0
+guard.error_log_hook=0
+guard.log_request_vars=0
+guard.log_channel=file
 ```
 
 All settings are `PHP_INI_SYSTEM` (including `guard.mode`). Directory-specific overrides are handled by policy files, not `.user.ini`.
@@ -184,12 +191,17 @@ Default values:
 - `guard.policy_dir` → `/etc/php-guard/<PHP_MAJOR.MINOR>/policy.d`
 - `guard.policy_owner` / `guard.policy_group` → `root`
 - `guard.mode` → `log`
-- `guard.backtrace` → `0`
+- `guard.backtrace` → `0` (frame list on BLOCK lines)
+- `guard.backtrace_log` → `0` (frame list on every logged line — the hunting mode for `mode=log` deployments)
 - `guard.empty_rules_action` → `block`
 - `guard.allow_runtime_reload` → `0` (disabled)
 - `guard.max_log_lines_per_request` → `1000`
 - `guard.max_log_size` → `104857600` (100 MiB)
 - `guard.max_arg_length` → `65536` (64 KiB)
+- `guard.include_hook` → `0` (off; `1` enables log-only include/require visibility)
+- `guard.error_log_hook` → `0` (off; `1` enables log-only error_log() visibility)
+- `guard.log_request_vars` → `0` (off; `1` captures `$_GET`/`$_POST`/`$_COOKIE` on BLOCK lines)
+- `guard.log_channel` → `file` (`file` / `syslog` / `both`)
 
 `guard.empty_rules_action` controls what happens in `block_pattern` mode when no usable rules are loaded:
 
@@ -262,12 +274,13 @@ Optional `field=pattern` conditions may appear after the first two tokens. All c
 Grammar:
 
 ```
-function  args_pattern  [field=pattern ...]
+function  args_pattern  [field=pattern ...] [action=log|block]
 ```
 
 - First token: function name or `*` (glob).
 - Second token: argument pattern (POSIX ERE), or `*` to skip the argument check.
-- Remaining tokens: optional conditions.
+- Remaining tokens: optional conditions and at most one `action=` token.
+- `action=log` marks the rule as log-only: a match records the rule text in the guard log and **allows** the call — the staged-rollout path from `log` to `block_pattern` (promote one rule at a time). `action=block` is the default. A matching `action=log` rule never shadows a blocking rule: when any blocking rule matches the same call, the call is blocked regardless of rule order in the file (fail-safe). A malformed action value rejects the whole line.
 - A value of exactly `*` is a no-op (the condition is ignored).
 - A field that is not written is not checked.
 - `*` inside a value is a glob wildcard (matches any sequence, including `/`).
@@ -325,7 +338,7 @@ Rules match against the **stringified** arguments of the hooked call:
 | float         | Decimal (via `serialize_precision`) |
 | bool          | `true` / `false`        |
 | null          | `null`                  |
-| array         | Bounded summary: `[elem1 elem2 …]` — strings/ints inlined, up to 8 elements, nesting depth 1; deeper or empty arrays render as `<array>` |
+| array         | Bounded summary: `[elem1 elem2 …]` — strings/ints inlined, up to 8 elements, nesting depth 1; string keys render as `key=value` (env maps of `proc_open`/`pcntl_exec`); deeper or empty arrays render as `<array>` |
 | object        | `<object>`              |
 | reference     | `<reference>`           |
 
@@ -345,10 +358,21 @@ The whole stringified argument string (raw and normalized) is bounded by `guard.
 ## Log Format
 
 ```
-[2026-12-24 15:00:00] | 12345 | 12345-1703250000123456 | 192.168.1.100 | example.com | /index.php | GET | Mozilla/5.0 | exec | ls \| grep foo | /var/www/app.php:42 | BLOCK\t(.*) (;|\||&&|\$\(|`)(.*)\t@index.php:12 >> handle@/var/www/app.php:38 >> exec@/var/www/app.php:42
+[2026-12-24T15:00:00.123Z] | 12345 | 12345-1703250000123456 | 192.168.1.100 | example.com | /index.php | GET | Mozilla/5.0 | exec | ls \| grep foo | /var/www/app.php:42 | BLOCK\t(.*) (;|\||&&|\$\(|`)(.*)\t@index.php:12 >> handle@/var/www/app.php:38 >> exec@/var/www/app.php:42\tGET[cmd=shell_exec] POST[password=***]
 ```
 
-12 pipe-separated fields; the last field contains three tab-separated values: `action`, `rule`, `backtrace`.
+12 pipe-separated fields; the last field contains tab-separated values: `action`, `rule`, `backtrace`, then (only on BLOCK lines with `guard.log_request_vars=1`) the request-variable capture, and finally the referer (`HTTP_REFERER`, `-`/empty when absent).  The trailing tab fields are appended, never inserted, so the pipe-field count — and every parser written against it — is unchanged; older log lines simply have fewer trailing fields.
+
+Timestamps are ISO-8601 UTC with millisecond precision (`2026-12-24T15:00:00.123Z`), so guard lines correlate unambiguously with access logs, journald and the notifier, and bursts inside one second remain orderable.
+
+### Request-variable capture (BLOCK lines)
+
+With `guard.log_request_vars=1`, BLOCK lines carry a final field with a bounded rendering of the request superglobals — the place the exploit payload usually lives (`?cmd=`, the POST body of a webshell request):
+
+- Format: `GET[k=v, ...] POST[...] COOKIE[...]`; up to 16 pairs per group.
+- The whole field is bounded by `guard.max_arg_length` and carries the ` ...[guard:TRUNCATED]` marker when cut.
+- Secret-looking keys (`password`, `passwd`, `pwd`, `pass`, `secret`, `token`, `apikey`/`api_key`, `auth`, `authorization`, `credential`, `private`, plus keys too long to inspect) have their values redacted to `***` before the value ever reaches the log.
+- Values are escaped like every other field; non-scalar values render as `<value>`.
 
 Special characters in arguments and rules are escaped before logging (`\n`, `\r`, `\t`, `\\`, `|`, `\0`, `<`, `>`, `?`).
 
@@ -372,6 +396,27 @@ When `guard.backtrace=1` and the SAPI is `cli` or `phpdbg`, the backtrace field 
 
 This makes console/cron-originated events attributable even though `REMOTE_ADDR` / `HTTP_HOST` are `-` for CLI runs.
 
+### Syslog channel and fail2ban
+
+`guard.log_channel=syslog|both` additionally (or exclusively) writes **BLOCK events** to syslog via `openlog("php-guard", LOG_PID, LOG_AUTH)` — one bounded line per event (`func`, `rule`, `ip`, `uri`, `request_id`, a truncated `args` excerpt). These land in journald / `auth.log`, where `journalctl` and existing monitoring see them without tailing the guard log. `guard.log_file` is untouched in `syslog` mode (no file writes at all); `both` keeps the file.
+
+The package ships a ready fail2ban filter, installed **once per PHP version** like the logrotate snippet (`packaging/fail2ban-filter.conf` → `/etc/fail2ban/filter.d/php<version>-guard.conf`; co-installed `phpX.Y-guard` packages never conflict, and each jail tails its own version's log):
+
+```ini
+# jail.local — example for PHP 8.4
+[php8.4-guard]
+enabled  = true
+filter   = php8.4-guard
+logpath  = /var/log/php8.4-guard.log
+maxretry = 2
+findtime = 600
+bantime  = 3600
+```
+
+fail2ban itself is not a package dependency: the filter only becomes active when you enable a jail. `tests/check-deb.sh` asserts the per-version filter file is present and version-substituted in the built `.deb`.
+
+The filter matches `| BLOCK |` lines with the client IP in the `REMOTE_ADDR` field (`<HOST>`). Guard's field escaping (a literal `|` inside any field becomes `\|`) guarantees the unescaped ` | BLOCK\t` separator can only come from the log writer, so a crafted argument cannot forge a BLOCK line. CLI runs log `-` in that field and never match.
+
 ## WeCom Notifier
 
 See `guard-notifier.py` and `notifier.env.example`. The notifier is a separate process that tails the guard log and forwards events to WeCom (WeChat Work) webhooks — do not merge it into the PHP request path.
@@ -383,13 +428,14 @@ Configuration (environment variables, see `notifier.env.example`):
 | `WECOM_URL_BLOCK` | — (required) | Webhook for BLOCK events |
 | `WECOM_URL_ALLOW` | empty | Webhook for ALLOW events |
 | `WECOM_URL_LOG` | empty | Webhook for LOG events |
-| `PHPGUARD_LOG` | `/var/log/php-guard.log` | Guard log to tail |
+| `PHPGUARD_LOG` | `/var/log/php<version>-guard.log` | Guard log(s) to tail: a single path, a comma-separated list of paths, and/or shell wildcards — e.g. `/var/log/php8.6-guard.log,/home/*/guard-cli.log`. This covers CLI PHP runs by normal users, whose guard log is not the global file the FPM pool writes to. Literal paths are followed even before they exist (`tail -F` waits); wildcard entries are re-scanned every 30 s, so log files created after startup are picked up automatically. The shipped sample config is templated with the package's PHP version |
 | `MIN_ACTION` | `BLOCK` | Minimum action level to forward (`LOG` < `ALLOW` < `BLOCK`) |
 | `ALLOW_FUNC_FILTER` | empty | Comma list: only these functions produce ALLOW notices |
 | `DEDUP_WINDOW` / `BATCH_WINDOW` / `BATCH_MAX` | `300` / `15` / `30` | Dedup window (s), batch window (s), max events per batch |
 | `RATE_LIMIT_PER_MIN` | `18` | Max messages per minute; WeCom errcode `45009` additionally sleeps 60 s |
 | `MAX_CONTENT` | `3800` | Max message size (bytes) |
 | `NOTIFIER_SOURCE_LABEL` | empty | Hardcoded `src: …` origin label; when empty it is resolved automatically (hostname → FQDN → `HTTP_HOST` → `REMOTE_ADDR`) |
+| `NOTIFIER_LANG` | `en` | Message language for the notifier's own output (`--check`/`--test`, error messages) and the static labels inside WeCom notices: `en` (default), `zh` (中文), `pl` (polski). Overridden by the `--lang` CLI flag. Event data (function names, URLs, rules, actions) is never translated |
 | `NOTIFIER_EXFIL_GUARD` | `1` | Exfil guard on: redact secret-looking values (`password=`, `token=`, `api_key=`, … → `***`) and strip URI query strings |
 | `NOTIFIER_INCLUDE_ARGS` | `0` | Include `args:` in notices (omitted while the exfil guard is on) |
 | `NOTIFIER_INCLUDE_BACKTRACE` | `0` | Include `bt:` in notices |
@@ -405,6 +451,119 @@ Hardening built into the notifier:
 - **Markdown escaping** — every field interpolated into the WeCom markdown message is escaped, so a crafted `User-Agent`/`REMOTE_ADDR` cannot inject markdown into the admin's WeCom client.
 - **Backpressure** — a full internal queue drops events with a rate-limited warning instead of blocking or growing unbounded.
 
+### Installing as a systemd service (Ubuntu packages)
+
+The notifier is **not part of the deb package by default**. Plain
+`apt install php8.6-guard` places nothing notifier-related into `/etc`, and no
+service is enabled or started. The package ships the raw material under
+`/usr/share/php-guard/<version>/`:
+
+| File | Purpose |
+|------|---------|
+| `guard-notifier.py` | the notifier script (installed into `/etc/php-guard/<version>/` on opt-in) |
+| `notifier.env.example` | sample configuration (installed as `notifier.env` on opt-in; `@PHP_VER@` placeholders are substituted at package build time) |
+| `php<version>-guard-notifier.service` | the systemd unit, rendered for this PHP version |
+| `install-notifier.sh` | the installer/remover |
+
+To install the notifier **after** the package is installed (example for PHP 8.6):
+
+```bash
+sudo /usr/share/php-guard/8.6/install-notifier.sh
+```
+
+On success it installs:
+
+- `/etc/php-guard/8.6/guard-notifier.py` — the notifier script (mode 0755);
+- `/etc/php-guard/8.6/notifier.env` — the configuration, copied from the sample on first install only (mode 0600 — it holds your webhook keys; re-running the installer never overwrites it);
+- `/etc/systemd/system/php8.6-guard-notifier.service` — the unit (`/etc/systemd/system` because it is a locally administered unit, unlike `php8.6-fpm.service` which lives in `/usr/lib/systemd/system`) — **installed disabled**; nothing is enabled or started automatically.
+
+The installer then prints the information and the commands for the next steps: edit the configuration, send a test message, and `systemctl enable --now php8.6-guard-notifier`.
+
+The unit content:
+
+```ini
+[Unit]
+Description=php8.6-guard WeCom Webhook Notifier
+Documentation=https://github.com/wieslawgolec/php-guard#readme
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/php-guard/8.6/notifier.env
+ExecStart=/usr/bin/python3 /etc/php-guard/8.6/guard-notifier.py
+Restart=always
+RestartSec=5
+RestartPreventExitStatus=2
+User=root
+Group=root
+
+[Install]
+WantedBy=multi-user.target
+```
+
+#### Test mode and configuration check
+
+The notifier script itself has two operator-facing modes (plus the default daemon mode):
+
+| Mode | What it does | Exit codes |
+|------|--------------|------------|
+| `guard-notifier.py` (no arguments) | run the daemon (what the systemd service runs) | `2` on any configuration error |
+| `--test` | send one test message to **every configured webhook URL** (`WECOM_URL_BLOCK`, plus `WECOM_URL_ALLOW`/`WECOM_URL_LOG` when set) and report per-URL `errcode` — verifies the configured URLs work before you enable the service | `0` when all sends answered `errcode=0`; `1` when the configuration is invalid (nothing is sent) or any send failed |
+| `--check` | validate the configuration and print a report — no network, nothing sent | `0` when configured; `1` when not configured / invalid |
+| `--env-file FILE` | load the configuration from `FILE` instead of `notifier.env` next to the script | — |
+| `--lang LANG` | message language for output and notice labels: `en` / `zh` / `pl` (overrides `NOTIFIER_LANG`) | — |
+
+```bash
+sudo python3 /etc/php-guard/8.6/guard-notifier.py --check   # offline config validation
+sudo python3 /etc/php-guard/8.6/guard-notifier.py --test    # one test message per configured webhook
+```
+
+A webhook URL still containing the sample placeholder (`…key=YOUR_…_KEY`) counts as **not configured**.
+
+#### No restart loop on an unconfigured service
+
+The service checks its configuration before doing anything: a missing, empty or still-placeholder `WECOM_URL_BLOCK`, or any invalid webhook URL (non-`https`, credentials, host outside `NOTIFIER_ALLOWED_WEBHOOK_HOSTS`), makes the notifier print the problem to stderr (→ the journal) and exit with code **2**. The unit sets `RestartPreventExitStatus=2`, which stops `Restart=always` for that exit code — so starting the service before it is configured reports the problem once and stays stopped instead of restart-looping every 5 seconds:
+
+```bash
+sudo systemctl start php8.6-guard-notifier
+journalctl -u php8.6-guard-notifier     # shows exactly what to fix
+```
+
+Once the configuration is fixed (`--check` passes, `--test` succeeds), `systemctl start` (or `enable --now`) runs the daemon normally. Any other exit (crash, `SIGKILL`, …) still restarts after `RestartSec=5` as before.
+
+#### Managing the service
+
+```bash
+sudo systemctl start    php8.6-guard-notifier
+sudo systemctl stop     php8.6-guard-notifier
+sudo systemctl restart  php8.6-guard-notifier
+sudo systemctl status   php8.6-guard-notifier
+sudo systemctl enable   php8.6-guard-notifier    # start at boot
+sudo systemctl disable  php8.6-guard-notifier    # do not start at boot
+```
+
+#### Upgrades and removal
+
+- **Package upgrade** — the `php<version>-guard` postinst refreshes an already-installed notifier: the script and the unit are updated to the new package version, the operator's `notifier.env` is never touched, and a running service is restarted once (`try-restart`) to pick up the new script. A fresh package install without a previously installed notifier only prints a hint pointing at `install-notifier.sh`.
+- **Removing the package** — `apt remove php8.6-guard` does not remove an installed notifier (the script, config and unit are not dpkg-tracked files); the service keeps running harmlessly (no new guard lines are written once the extension is gone). Clean it up with:
+
+  ```bash
+  sudo /usr/share/php-guard/8.6/install-notifier.sh remove
+  ```
+
+  which stops/disables and deletes the unit and the script but **keeps** `notifier.env` (your webhook keys) — delete that file manually if you no longer need it.
+
+## Log-only visibility hooks (include/require, error_log)
+
+Two opt-in hooks extend the audit trail to the remaining RCE entry paths without taking any blocking decision:
+
+- **`guard.include_hook=1`** — hooks `zend_compile_file`, the compile step of every `include`/`require`. Each included path is checked against (a) a built-in indicator set (`"://"` — catches `php://input`, `php://filter`, `data://`, `phar://`, `zip://`, remote URLs — `/tmp/`, `/dev/shm`, `/proc/`) and (b) any loaded rules whose function name is `include`. A hit is recorded as a `LOG` line with the function name `include`, the path as the argument, and the matched rule or `(include_indicator:…)`. This shows **which attacker-controlled file was executed** — the usual webshell entry path — complementing the exec-family hooks that show what the shell then *did*.
+- **`guard.error_log_hook=1`** — hooks `error_log()` (log-only; `error_log(..., 1, ...)` is the remaining `putenv()`/`LD_PRELOAD` chain receiver). Every call is recorded as a `LOG` line.
+
+Both are OFF by default and never block, regardless of `guard.mode` (except `none`, which disables them too). Cost when enabled: a few `strstr` calls plus one rule evaluation per include (~1–5 µs), and one log write per recorded call. When disabled, the only cost is one boolean check.
+
+The primary script itself is compiled through the same hook: with `guard.include_hook=1` you get one `include` line per request naming the entry script. Silence it with a whitelist-free accept (it is log-only) or by not enabling the hook.
+
 ## Performance
 
 | Operation                          | Approx. cost          | Notes                                      |
@@ -412,10 +571,13 @@ Hardening built into the notifier:
 | Request with no hooked calls       | ~0                    | Hook not entered                           |
 | Allowed call (log only)            | 10–20 µs              | Main log write                             |
 | Blocked call + backtrace           | 30–60 µs              | Only when `backtrace=1`                    |
+| Logged call + backtrace (LOG lines)| 30–60 µs              | Only when `backtrace_log=1`               |
 | Rule check (< 200 rules)           | 1–5 µs                | Linear scan                                |
 | Rule check (≥ 200 rules)           | ~1 µs + k×regexec     | Hash lookup                                |
 
 `max_log_lines_per_request` and `max_log_size` add an integer compare and one `fstat()` per log write. Negligible on local filesystems.
+
+The log stream is cached per path (opened once, `flock` + `fflush` per line) instead of open/`fstat`/close per line: ~2–3 syscalls saved per logged call, which matters exactly in the flood scenario the caps defend against. Rotation is picked up automatically within ~1 s: `create`-style (new inode) reopens the stream, `copytruncate` resumes on the per-write size check. Lines written between a rename and the next revalidation land in the already-rotated file (data preserved, in the old file).
 
 ## Security Considerations
 
@@ -473,6 +635,8 @@ Rules match against stringified arguments (see the table in [Rules and Whitelist
 
 The extension does not rotate `guard.log_file` or `guard.allow_log_file`. Place them on a rotation-managed path (logrotate, a journald-derived log, or a mounted log volume) or set `guard.max_log_size` and rotate externally. Without one of these, log files grow unbounded.
 
+The log stream is held open across requests and re-validated against the log path's identity (dev/inode) at most once per second, so `logrotate` with `create` is detected within ~1 s and `copytruncate` immediately. A `postrotate` reload is therefore no longer required for correctness — only for reopening after external permission changes.
+
 The Ubuntu package ships an example `/etc/logrotate.d/php<version>-guard` snippet (daily, keep 14, compress, `delaycompress`); uncomment its `postrotate` reload hook if you run PHP-FPM.
 
 `guard.max_log_size` stops writes when the file exceeds the configured size — this is a safety valve, not a substitute for rotation. Once the threshold is crossed, the extension skips further writes to that path until the file is rotated or truncated.
@@ -507,7 +671,7 @@ The webhook notifier is responsible for its own content escaping if it forwards 
 
 php-guard hooks a fixed list of internal functions and `eval()`. The following known execution sinks are **not** hooked:
 
-- `mail()`, `mb_send_mail()`, `error_log()` — all can be used in `LD_PRELOAD`-style attacks (see "The `putenv` / `LD_PRELOAD` chain" below). The extension emits a startup warning that `mail()`'s 5th parameter (`additional_params`) is a sendmail argument-injection vector.
+- `error_log()` — usable in `LD_PRELOAD`-style attacks when called with message type 1 (see "The `putenv` / `LD_PRELOAD` chain" above). Too commonly used for ordinary diagnostics to be on the blockable hook list; enable log-only visibility with `guard.error_log_hook=1`.
 - `imap_open()` — CVE-2018-19518 style RCE via crafted mailbox strings. A startup warning is emitted when the `imap` extension is loaded.
 - `FFI::cdef()` — usable from a web request only when `ffi.enable=true` in `php.ini`. The default `preload` blocks it. The extension emits a startup warning when `ffi.enable` is `true`.
 - `ReflectionFunction` — a reflection API, not an execution sink on its own. Only exploitable in combination with another primitive.
@@ -523,6 +687,8 @@ php-guard hooks a fixed list of internal functions and `eval()`. The following k
 1. Attacker calls `putenv("LD_PRELOAD=/path/to/evil.so")`.
 2. Attacker calls `mail()` (or `mb_send_mail()` or `error_log(..., 1, ...)`).
 3. PHP's `php_mail()` spawns `sendmail_path`, which inherits `LD_PRELOAD` and loads `evil.so`, running the attacker's constructor outside PHP's restrictions.
+
+`mail()` and `mb_send_mail()` are hooked, so both steps are visible in the guard log; in blocking modes the chain breaks at either step (`putenv` is not a whitelist match for the attacker, and the `mail` call can be blocked by a 5th-parameter rule).
 
 The chain is exploitable from a web SAPI (FPM, Apache mod_php, CGI) when all three conditions hold: `putenv()` is callable, a sendmail-compatible binary exists at `sendmail_path`, and the attacker can write a `.so` to a readable path.
 
@@ -550,9 +716,20 @@ Backtrace is limited to 5 frames and ignores arguments. It is intended for ident
 
 ### `request_id` uniqueness
 
-`request_id` is generated in RINIT as `<32 hex digits>-<pid>-<nanoseconds>-<counter>`; the hex portion is 128 random bits from `/dev/urandom` (on systems without it, a weaker pid/time/clock/rand mix is used). With urandom this is unique across workers and hosts for practical purposes. On the no-urandom fallback path, treat `request_id` as a correlation aid, not a globally unique primary key.
+`request_id` is generated in RINIT as `<boot16>-<rnd16>-<pid>-<nanoseconds>-<counter>`: the first 16 hex chars of `/proc/sys/kernel/random/boot_id` (unique per host-boot), 64 fresh random bits from `getrandom(2)` (falling back to `/dev/urandom`), the pid, a nanosecond timestamp and a per-process counter. The boot segment guarantees uniqueness between hosts and boots even on the degraded pid/time/clock/rand fallback (the same pid in the same second on two hosts would otherwise collide); on that fallback path, treat `request_id` as a correlation aid, not a globally unique primary key.
 
-### Performance for the new caps
+### Log-only visibility hooks (include/require, error_log)
+
+Two opt-in hooks extend the audit trail to the remaining RCE entry paths without taking any blocking decision:
+
+- **`guard.include_hook=1`** — hooks `zend_compile_file`, the compile step of every `include`/`require`. Each included path is checked against (a) a built-in indicator set (`"://"` — catches `php://input`, `php://filter`, `data://`, `phar://`, `zip://`, remote URLs — `/tmp/`, `/dev/shm`, `/proc/`) and (b) any loaded rules whose function name is `include`. A hit is recorded as a `LOG` line with the function name `include`, the path as the argument, and the matched rule or `(include_indicator:…)`. This shows **which attacker-controlled file was executed** — the usual webshell entry path — complementing the exec-family hooks that show what the shell then *did*.
+- **`guard.error_log_hook=1`** — hooks `error_log()` (log-only; `error_log(..., 1, ...)` is the remaining `putenv()`/`LD_PRELOAD` chain receiver). Every call is recorded as a `LOG` line.
+
+Both are OFF by default and never block, regardless of `guard.mode` (except `none`, which disables them too). Cost when enabled: a few `strstr` calls plus one rule evaluation per include (~1–5 µs), and one log write per recorded call. When disabled, the only cost is one boolean check.
+
+The primary script itself is compiled through the same hook: with `guard.include_hook=1` you get one `include` line per request naming the entry script. Silence it with a whitelist-free accept (it is log-only) or by not enabling the hook.
+
+## Performance for the new caps
 
 `guard.max_log_lines_per_request` and `guard.max_log_size` add an integer compare per log write and one `fstat()` per `guard_open_log()` call. The `fstat()` on every write is negligible on local filesystems but adds a syscall per hooked call. In high-rate `log` mode, consider setting `max_log_lines_per_request` low (e.g. 50) to reduce the total write rate. `guard.max_arg_length` bounds the worst-case per-call capture work (stringify + escape + regex), which is the more important cap under a flood.
 
@@ -560,10 +737,10 @@ Backtrace is limited to 5 frames and ignores arguments. It is intended for ident
 
 - Whitelist takes precedence over blacklist.
 - Hash table is built only when the rule count reaches 200.
-- `request_id` is generated in RINIT as `<hex32>-<pid>-<nanoseconds>-<counter>` (128 random bits from `/dev/urandom`) and released in RSHUTDOWN.
+- `request_id` is generated in RINIT as `<boot16>-<rnd16>-<pid>-<ns>-<counter>` (boot_id prefix + 64 random bits via `getrandom(2)`/`/dev/urandom`) and released in RSHUTDOWN.
 - HTTP headers are cached per request: the cache is built lazily on the first `header`/`user_agent` condition evaluation of a request and freed in RSHUTDOWN; requests whose rules need no headers never build it.
 - All special characters in arguments and rules are escaped before logging.
-- Process-function calls are matched twice (raw and shell-normalized argument string); both are bounded by `guard.max_arg_length`.
+- Process-function calls are matched twice (raw and shell-normalized argument string) in `block_pattern` mode only; in `log`/`block_all` the normalized copy is never used and the pass is skipped. Both passes are bounded by `guard.max_arg_length`.
 - ZTS mutex protects all rule-table mutations and lookups.
 - An additional always-available mutex serializes log writes within a process.
 - The module entry is registered as `"guard"`.
