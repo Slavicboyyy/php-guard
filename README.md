@@ -29,7 +29,7 @@ It supports PHP 7.0 through 8.7 (including the current git master).
 - Rules, whitelist, and policy files are loaded through a hardened path: `O_NOFOLLOW`, owner/group checks (`guard.policy_owner`/`guard.policy_group`), refusal of world-writable and non-regular files, 4 MiB size limit.
 - Thread-safe rule access on ZTS builds.
 - **Syslog/journald channel** (`guard.log_channel=syslog|both`): BLOCK events also go to syslog (`php-guard`, `LOG_AUTH`/`LOG_PID`) where `journalctl` and existing infra see them — pairs with the shipped **fail2ban filter**, installed per PHP version as `/etc/fail2ban/filter.d/php<version>-guard.conf`, to ban hosts producing guard BLOCK events.
-- Optional WeCom (WeChat Work) webhook notifier with deduplication, batching, rate-limit handling, source labelling (`src: …`), secret redaction, and webhook host allow-listing.
+- Optional WeCom (WeChat Work) webhook notifier with deduplication, batching, rate-limit handling, source labelling (`src: …`), secret redaction, and webhook host allow-listing. **Ships as an opt-in Ubuntu systemd service**: the package carries the raw material under `/usr/share/php-guard/<ver>/`, and `install-notifier.sh` installs the script + sample config into `/etc/php-guard/<ver>/` plus a **disabled** `php<ver>-guard-notifier.service` unit; the notifier script has a `--test` mode (send a test message to every configured webhook) and an offline `--check` mode, and an unconfigured service cannot restart-loop (exit code 2 + `RestartPreventExitStatus=2`).
 
 ## Supported PHP Versions
 
@@ -107,6 +107,31 @@ It installs `guard.so`, enables the extension via `phpenmod`, and places a defau
 See the full documentation for verification steps, directory policies, and configuration.  
 The default `guard.mode=log` is safe to deploy. For production `block_pattern` the default `empty_rules_action=block` is already fail-closed.
 
+### Optional: WeCom notifier as a systemd service (Ubuntu)
+
+The WeCom notifier is **not installed by default** — plain `apt install php8.6-guard` places nothing notifier-related into `/etc` and enables no service. The package ships the raw material under `/usr/share/php-guard/8.6/` instead. To opt in:
+
+```bash
+sudo /usr/share/php-guard/8.6/install-notifier.sh
+```
+
+This installs the notifier script and a sample configuration (`/etc/php-guard/8.6/notifier.env`, mode 0600, never overwritten on re-install) plus the systemd unit `/etc/systemd/system/php8.6-guard-notifier.service` — **disabled** — and prints the next-step commands. Then:
+
+1. Put your webhook URL(s) into the configuration (`WECOM_URL_BLOCK` is required).
+2. Verify the configured URLs actually work — sends one test message per configured webhook:
+
+   ```bash
+   sudo python3 /etc/php-guard/8.6/guard-notifier.py --test
+   ```
+
+3. Enable and start the service:
+
+   ```bash
+   sudo systemctl enable --now php8.6-guard-notifier
+   ```
+
+Manage it with `systemctl start/stop/restart/status/disable php8.6-guard-notifier`. While the configuration is missing or still contains the sample placeholder, the service refuses to run (exit code 2, `RestartPreventExitStatus=2` in the unit) instead of restart-looping — `journalctl -u php8.6-guard-notifier` shows what to fix, and `sudo python3 /etc/php-guard/8.6/guard-notifier.py --check` validates the configuration offline. See the documentation for details.
+
 ### Build from source (alternative)
 
 1. **Build the extension** (a multi-version build script is provided):
@@ -144,10 +169,10 @@ sudo phpenmod -v 8.6 guard
 * `config.m4` – Autotools configuration
 * `build.sh` – multi-version build script
 * `tools/package.sh` – generates the Ubuntu packages (`phpX.Y-guard`)
-* `guard-notifier.py` – WeCom notifier daemon
+* `guard-notifier.py` – WeCom notifier daemon (`--test` / `--check` modes)
 * `notifier.env.example` – example environment file for the notifier
 * `docs/` – detailed documentation in English, Polish, and Chinese
-* `packaging/` – packaging templates (`guard.ini`, `rules.conf`, `whitelist.conf`, `logrotate.conf`, etc.)
+* `packaging/` – packaging templates (`guard.ini`, `rules.conf`, `whitelist.conf`, `logrotate.conf`, `notifier.service.in`, `install-notifier.sh`, etc.)
 
 ## Support the project
 

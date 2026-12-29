@@ -24,9 +24,52 @@ All notable changes to php-guard are documented here. Format follows
 - `$_SERVER`-derived log fields (referer and friends) also resolve from
   the global symbol table, so CLI runs and scripts that rebuild
   `$_SERVER` see the same values as web SAPIs.
+- The shipped notifier sample config and the documentation pointed
+  `PHPGUARD_LOG` at `/var/log/php-guard.log`, but the extension's default
+  log file is per PHP version (`/var/log/php<version>-guard.log`) — a
+  notifier configured from the sample would have tailed a file nothing
+  writes to. The sample config is now templated with the package's PHP
+  version at build time.
 
 ### Added
 
+- **Ubuntu systemd service for the WeCom notifier, opt-in.** The deb
+  packages ship the notifier material under `/usr/share/php-guard/<ver>/`
+  (`guard-notifier.py`, the templated `notifier.env.example`, a rendered
+  `php<ver>-guard-notifier.service` unit and `install-notifier.sh`) —
+  plain `apt install php<ver>-guard` places nothing notifier-related into
+  `/etc` and enables nothing. Running
+  `sudo /usr/share/php-guard/<ver>/install-notifier.sh` installs the
+  script and a sample `/etc/php-guard/<ver>/notifier.env` (mode 0600,
+  never overwritten on re-install) plus the unit
+  `/etc/systemd/system/php<ver>-guard-notifier.service` **disabled**, then
+  prints the test / enable / start / stop / restart commands. Package
+  upgrades refresh an already-installed notifier (script + unit only —
+  the operator's `notifier.env` is never touched; a running service is
+  `try-restart`ed once) and a fresh install gets a hint pointing at the
+  installer. `install-notifier.sh remove` reverts it (the configuration
+  file is kept). Covered by `tests/check-deb.sh` payload assertions and a
+  new CI job that renders the payload, verifies the unit with
+  `systemd-analyze`, installs it, proves an unconfigured start does not
+  restart-loop and exercises install/re-install/remove.
+- **Notifier `--test` and `--check` modes** (`guard-notifier.py
+  --test`, `--check`, `--env-file FILE`). `--test` sends one test
+  message to every configured webhook URL and reports per-URL results
+  (exit 0 only when all answer `errcode=0`), so the operator can verify
+  the configured URLs work before enabling the service; `--check`
+  validates the configuration offline (exit 0 ready / 1 not configured)
+  and prints a report. `--env-file` loads a configuration from an
+  explicit path; when run as a script the notifier always loads
+  `notifier.env` from its own directory first (file values win over
+  inherited variables), so manual runs see exactly what the systemd
+  service sees.
+- **Unconfigured services cannot restart-loop.** Configuration errors
+  (missing or still-placeholder `WECOM_URL_BLOCK` — the sample
+  `…key=YOUR_…_KEY` counts as not configured — and any invalid webhook
+  URL) now exit with code 2 in every mode, and the unit sets
+  `RestartPreventExitStatus=2`: starting the service before it is
+  configured reports the problem to the journal once and stays stopped
+  instead of restart-looping every 5 seconds.
 - `mail()` and `mb_send_mail()` are hooked like the other dangerous
   functions (the 5th parameter is the sendmail argument-injection vector
   and the receiver of the `putenv()`/`LD_PRELOAD` chain; `mb_send_mail`
