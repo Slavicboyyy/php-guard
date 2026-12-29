@@ -70,6 +70,9 @@ jobs:
           bash tools/package.sh --source ${{ matrix.php }}
           ls -l pkg/
 
+      - name: Verify built .deb package
+        run: bash tests/check-deb.sh pkg/*.deb "${{ matrix.php }}"
+
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
