@@ -2,8 +2,9 @@
 set -euo pipefail
 unset MODE
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-tmp="$(cd "$(mktemp -d)" && pwd)"
-trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+tmp_real=$(realpath -e -- "$tmp") && tmp=$tmp_real || exit 1
 bin="$tmp/bin"
 mkdir -p "$bin"
 cp "$repo/build.sh" "$tmp/build.sh" && chmod -x "$tmp/build.sh"
@@ -55,6 +56,18 @@ bash "$tmp/build.sh" 8.3 bad >"$tmp/o" 2>"$tmp/e" || rc=$?
 [[ "$rc" -eq 2 ]] || fail "invalid version: expected 2, got $rc"
 grep -Fq "invalid PHP version 'bad'" "$tmp/e" || fail "missing diagnostic for bad"
 [[ ! -e "$tmp/build" ]] || fail "build directory created before validation"
+
+link_dir="$tmp/link dir"
+outside_dir="$tmp/outside"
+so="$tmp/build/php8.2/modules/guard.so"
+mkdir -p "$link_dir" "$outside_dir"
+ln -s "../build.sh" "$link_dir/build-link.sh"
+out="$(cd "$outside_dir" && bash "$link_dir/build-link.sh" 8.2)"
+[[ -f "$so" ]] || fail "symlink run: missing $so"
+grep -Fxq "OK: $so" <<< "$out" || fail "symlink run: missing OK line for 8.2"
+[[ ! -e "$link_dir/build" ]] || fail "symlink run: stray build under link dir"
+[[ ! -e "$outside_dir/build" ]] || fail "symlink run: stray build under cwd"
+rm -rf -- "$tmp/build"
 
 out="$(bash "$tmp/build.sh" 8.2 8.3)"
 for v in 8.2 8.3; do
