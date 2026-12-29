@@ -261,8 +261,8 @@ function    args_pattern
 Example:
 
 ```
-exec        (.*)(;|\||&&|\$(|`)(.*)
-system      (.*)(;|\||&&|\$(|`)(.*)
+exec        (.*)(;|\||&&|\$\(|`)(.*)
+system      (.*)(;|\||&&|\$\(|`)(.*)
 eval        (base64_decode|eval|system|exec|passthru)
 shell_exec  .*
 ```
@@ -358,7 +358,7 @@ The whole stringified argument string (raw and normalized) is bounded by `guard.
 ## Log Format
 
 ```
-[2026-12-24T15:00:00.123Z] | 12345 | 12345-1703250000123456 | 192.168.1.100 | example.com | /index.php | GET | Mozilla/5.0 | exec | ls \| grep foo | /var/www/app.php:42 | BLOCK\t(.*) (;|\||&&|\$(|`)(.*)\t@index.php:12 >> handle@/var/www/app.php:38 >> exec@/var/www/app.php:42\tGET[cmd=shell_exec] POST[password=***]
+[2026-12-24T15:00:00.123Z] | 12345 | 12345-1703250000123456 | 192.168.1.100 | example.com | /index.php | GET | Mozilla/5.0 | exec | ls \| grep foo | /var/www/app.php:42 | BLOCK\t(.*) (;|\||&&|\$\(|`)(.*)\t@index.php:12 >> handle@/var/www/app.php:38 >> exec@/var/www/app.php:42\tGET[cmd=shell_exec] POST[password=***]
 ```
 
 12 pipe-separated fields; the last field contains tab-separated values: `action`, `rule`, `backtrace`, then (only on BLOCK lines with `guard.log_request_vars=1`) the request-variable capture, and finally the referer (`HTTP_REFERER`, `-`/empty when absent).  The trailing tab fields are appended, never inserted, so the pipe-field count — and every parser written against it — is unchanged; older log lines simply have fewer trailing fields.
@@ -424,7 +424,7 @@ See `guard-notifier.py` and `notifier.env.example`. The notifier is a separate p
 Configuration (environment variables, see `notifier.env.example`):
 
 | Variable | Default | Meaning |
-|----------|---------|--------|
+|----------|---------|---------|
 | `WECOM_URL_BLOCK` | — (required) | Webhook for BLOCK events |
 | `WECOM_URL_ALLOW` | empty | Webhook for ALLOW events |
 | `WECOM_URL_LOG` | empty | Webhook for LOG events |
@@ -458,7 +458,7 @@ service is enabled or started. The package ships the raw material under
 `/usr/share/php-guard/<version>/`:
 
 | File | Purpose |
-|------|--------|
+|------|---------|
 | `guard-notifier.py` | the notifier script (installed into `/etc/php-guard/<version>/` on opt-in) |
 | `notifier.env.example` | sample configuration (installed as `notifier.env` on opt-in; `@PHP_VER@` placeholders are substituted at package build time) |
 | `php<version>-guard-notifier.service` | the systemd unit, rendered for this PHP version |
