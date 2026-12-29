@@ -419,7 +419,7 @@ Zobacz `guard-notifier.py` i `notifier.env.example`. Notifier to osobny proces, 
 Konfiguracja (zmienne środowiskowe, patrz `notifier.env.example`):
 
 | Zmienna | Domyślnie | Znaczenie |
-|---------|-----------|-----------|
+|---------|-----------|------------|
 | `WECOM_URL_BLOCK` | — (wymagane) | Webhook dla zdarzeń BLOCK |
 | `WECOM_URL_ALLOW` | puste | Webhook dla zdarzeń ALLOW |
 | `WECOM_URL_LOG` | puste | Webhook dla zdarzeń LOG |
@@ -430,6 +430,7 @@ Konfiguracja (zmienne środowiskowe, patrz `notifier.env.example`):
 | `RATE_LIMIT_PER_MIN` | `18` | Maks. wiadomości na minutę; errcode WeCom `45009` dodatkowo usypia na 60 s |
 | `MAX_CONTENT` | `3800` | Maks. rozmiar wiadomości (bajty) |
 | `NOTIFIER_SOURCE_LABEL` | puste | Zahardkodowana etykieta źródła `src: …`; pusta — rozwiązywana automatycznie (hostname → FQDN → `HTTP_HOST` → `REMOTE_ADDR`) |
+| `NOTIFIER_LANG` | `en` | Język komunikatów notifiera (własne komunikaty `--check`/`--test`, komunikaty błędów) oraz statycznych etykiet w powiadomieniach WeCom: `en` (domyślny), `zh` (中文), `pl` (polski). Nadpisywany flagą `--lang`. Dane zdarzeń (nazwy funkcji, URL-e, reguły, akcje) nigdy nie są tłumaczone |
 | `NOTIFIER_EXFIL_GUARD` | `1` | Exfil guard włączony: redaguj wartości wyglądające na sekrety (`password=`, `token=`, `api_key=` itd. → `***`) i usuwaj query string URI |
 | `NOTIFIER_INCLUDE_ARGS` | `0` | Dołącz `args:` do powiadomień (domyślnie pomijane przy włączonym exfil guard) |
 | `NOTIFIER_INCLUDE_BACKTRACE` | `0` | Dołącz `bt:` do powiadomień |
@@ -502,6 +503,7 @@ Skrypt notifiera ma dwa tryby dla operatora (plus domyślny tryb demona):
 | `--test` | wysyła jedną wiadomość testową do **każdego skonfigurowanego URL webhooka** (`WECOM_URL_BLOCK`, plus `WECOM_URL_ALLOW`/`WECOM_URL_LOG` gdy ustawione) i raportuje per-URL `errcode` — weryfikacja, czy skonfigurowane URL-e działają, zanim włączysz usługę | `0`, gdy wszystkie wysyłki odpowiedziały `errcode=0`; `1`, gdy konfiguracja jest niepoprawna (nic nie jest wysyłane) lub któraś wysyłka zawiodła |
 | `--check` | waliduje konfigurację i wypisuje raport — bez sieci, nic nie jest wysyłane | `0` gdy skonfigurowane; `1` gdy nieskonfigurowane / niepoprawne |
 | `--env-file FILE` | ładuje konfigurację z `FILE` zamiast `notifier.env` obok skryptu | — |
+| `--lang LANG` | język komunikatów i etykiet w powiadomieniach: `en` / `zh` / `pl` (nadpisuje `NOTIFIER_LANG`) | — |
 
 ```bash
 sudo python3 /etc/php-guard/8.6/guard-notifier.py --check   # offline walidacja konfiguracji
