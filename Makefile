@@ -6,8 +6,10 @@
 # directory is discovered via php-configX.Y --extension-dir, and the
 # SAPI‑specific conf.d directories are scanned under /etc/php/<version>/.
 
-PHP_VERSIONS := $(shell ls /usr/bin/phpize[0-9]* 2>/dev/null \
-                   | sed 's|.*/phpize||' | sort -V)
+PHP_VERSIONS := $(shell for f in /usr/bin/phpize[0-9]*; do \
+	[ -f "$$f" ] && [ -x "$$f" ] && printf '%s\0' "$$f"; \
+done | sed -z -nE 's|^/usr/bin/phpize([0-9]+\.[0-9]+)$$|\1|p' \
+	| tr '\0' '\n' | sort -V)
 
 EXT_NAME     := php-guard
 MODULE       := guard.so
