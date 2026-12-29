@@ -63,6 +63,14 @@ All notable changes to php-guard are documented here. Format follows
   `notifier.env` from its own directory first (file values win over
   inherited variables), so manual runs see exactly what the systemd
   service sees.
+- **Multiple guard logs per notifier** — `PHPGUARD_LOG` now accepts a
+  comma-separated list of paths and shell wildcards (e.g.
+  `/var/log/php8.6-guard.log,/home/*/guard-cli.log`). The notifier keeps
+  one `tail -F` per resolved file and re-expands the spec every 30 s, so
+  wildcard-matched log files created after startup are picked up
+  automatically. This covers CLI PHP runs by normal users: guard then
+  logs to a per-user file the global (root-owned) log misses, and one
+  notifier tails all of them. `--check` lists every resolved file.
 - **Unconfigured services cannot restart-loop.** Configuration errors
   (missing or still-placeholder `WECOM_URL_BLOCK` — the sample
   `…key=YOUR_…_KEY` counts as not configured — and any invalid webhook

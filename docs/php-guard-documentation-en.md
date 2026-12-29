@@ -428,7 +428,7 @@ Configuration (environment variables, see `notifier.env.example`):
 | `WECOM_URL_BLOCK` | — (required) | Webhook for BLOCK events |
 | `WECOM_URL_ALLOW` | empty | Webhook for ALLOW events |
 | `WECOM_URL_LOG` | empty | Webhook for LOG events |
-| `PHPGUARD_LOG` | `/var/log/php<version>-guard.log` | Guard log to tail (per PHP version — e.g. `/var/log/php8.6-guard.log`; the shipped sample config is templated with the package's PHP version) |
+| `PHPGUARD_LOG` | `/var/log/php<version>-guard.log` | Guard log(s) to tail: a single path, a comma-separated list of paths, and/or shell wildcards — e.g. `/var/log/php8.6-guard.log,/home/*/guard-cli.log`. This covers CLI PHP runs by normal users, whose guard log is not the global file the FPM pool writes to. Literal paths are followed even before they exist (`tail -F` waits); wildcard entries are re-scanned every 30 s, so log files created after startup are picked up automatically. The shipped sample config is templated with the package's PHP version |
 | `MIN_ACTION` | `BLOCK` | Minimum action level to forward (`LOG` < `ALLOW` < `BLOCK`) |
 | `ALLOW_FUNC_FILTER` | empty | Comma list: only these functions produce ALLOW notices |
 | `DEDUP_WINDOW` / `BATCH_WINDOW` / `BATCH_MAX` | `300` / `15` / `30` | Dedup window (s), batch window (s), max events per batch |
