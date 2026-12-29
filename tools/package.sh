@@ -82,7 +82,7 @@ if [[ ! -f "$PHP_CONFIG" || ! -x "$PHP_CONFIG" || ! -f "$PHPIZE" || ! -x "$PHPIZ
   exit 1
 fi
 
-if ! php_config_ver="$($PHP_CONFIG --version)"; then
+if ! php_config_ver="$("$PHP_CONFIG" --version)"; then
   printf 'Error: php-config --version failed\n' >&2
   exit 1
 fi
@@ -97,7 +97,7 @@ if [[ ${BASH_REMATCH[1]} != "$PHP_VER" ]]; then
   exit 1
 fi
 
-EXT_DIR="$($PHP_CONFIG --extension-dir)"
+EXT_DIR="$("$PHP_CONFIG" --extension-dir)"
 EXT_DIR_NAME="$(basename "$EXT_DIR")"
 
 mkdir -p build pkg
