@@ -2,8 +2,9 @@
 """php-guard-wecom-notifier — routing + dedup + rate-limit + drop logging + source label.
 
 Modes:
-  (no arguments)  run the daemon: tail PHPGUARD_LOG and forward events to
-                  the configured WeCom webhooks (what the systemd service runs)
+  (no arguments)  run the daemon: tail the PHPGUARD_LOG file(s) and forward
+                  events to the configured WeCom webhooks (what the systemd
+                  service runs)
   --check         validate the configuration and print a report — no network,
                   no message sent; exit 0 = configured, 1 = not configured
   --test          send one test message to every configured webhook URL and
@@ -18,8 +19,15 @@ so a manual run sees exactly what the systemd service (EnvironmentFile=)
 would see.  Configuration errors exit with code 2 — the unit sets
 RestartPreventExitStatus=2, so an unconfigured service reports the problem
 once and stays stopped instead of restart-looping.
+
+PHPGUARD_LOG may name several log files: a comma-separated list of paths,
+each optionally containing shell wildcards (* ? [seq]) — e.g.
+"/var/log/php8.6-guard.log,/home/*/guard-cli.log".  This covers CLI PHP
+runs by normal users, whose guard log is not the global file the FPM pool
+writes to.  Wildcard entries are re-scanned every 30 s, so log files
+created after startup are picked up automatically.
 """
-import argparse, os, sys, json, time, queue, signal, threading, subprocess
+import argparse, glob, os, sys, json, time, queue, signal, threading, subprocess
 import urllib.request, urllib.error
 import socket
 from dataclasses import dataclass
@@ -96,7 +104,7 @@ SOURCE_LABEL     = os.environ.get("NOTIFIER_SOURCE_LABEL", "").strip()
 WECOM_URL_BLOCK  = os.environ.get("WECOM_URL_BLOCK", "")
 WECOM_URL_ALLOW  = os.environ.get("WECOM_URL_ALLOW", "")
 WECOM_URL_LOG    = os.environ.get("WECOM_URL_LOG", "")
-LOG_FILE         = os.environ.get("PHPGUARD_LOG", "/var/log/php-guard.log")
+LOG_SPEC         = os.environ.get("PHPGUARD_LOG", "/var/log/php-guard.log")
 MIN_ACTION       = os.environ.get("MIN_ACTION", "BLOCK").upper()
 ALLOW_FUNCS      = set(f.strip() for f in
                        os.environ.get("ALLOW_FUNC_FILTER", "").split(",") if f.strip())
@@ -365,31 +373,90 @@ def send_wecom(url: str, content: str) -> bool:
         print(f"[wecom] {ex}", file=sys.stderr)
         return False
 
-def reader(q: queue.Queue, stop: threading.Event):
+# ---------------------------------------------------------------------------
+# Log file expansion — PHPGUARD_LOG is a comma-separated list of paths; each
+# entry may contain shell wildcards (* ? [seq]).  Literal entries are kept
+# even when the file does not exist yet (tail -F waits for it to appear);
+# wildcard entries expand to the files that exist right now.  The reader
+# below re-expands the spec periodically, so logs created later — e.g. a CLI
+# user's guard log — are picked up without a restart.
+# ---------------------------------------------------------------------------
+_GLOB_CHARS = ("*", "?", "[")
+
+def expand_log_spec(spec: str = None) -> list:
+    """Expand the PHPGUARD_LOG spec into a sorted, de-duplicated list of
+    concrete log paths (possibly empty when a wildcard matches nothing)."""
+    spec = LOG_SPEC if spec is None else spec
+    found = set()
+    for entry in (e.strip() for e in (spec or "").split(",") if e.strip()):
+        if any(c in entry for c in _GLOB_CHARS):
+            found.update(glob.glob(entry))
+        else:
+            found.add(entry)
+    return sorted(found)
+
+def tail_file(path: str, q: queue.Queue, stop: threading.Event,
+              remove: threading.Event, procbox: dict):
+    """Follow one log file (tail -F) and feed its lines into the shared
+    queue.  Exits when stop or remove is set; restarts tail with a 1 s
+    backoff after a failure (tail -F itself waits for missing files).
+    procbox holds the current tail process so the supervisor can kill it
+    promptly when this file is no longer wanted."""
     drop_count = 0
     last_drop_log = 0.0
-    while not stop.is_set():
+    while not stop.is_set() and not remove.is_set():
         proc = subprocess.Popen(
-            ["tail", "-F", "-n", "0", LOG_FILE],
+            ["tail", "-F", "-n", "0", path],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, bufsize=1)
+        procbox["proc"] = proc
         try:
             for line in proc.stdout:
-                if stop.is_set(): break
+                if stop.is_set() or remove.is_set(): break
                 try:
                     q.put_nowait(line)
                 except queue.Full:
                     drop_count += 1
                     now = time.time()
                     if now - last_drop_log >= 10.0:  # rate-limit the warning
-                        print(f"[notifier] queue full — dropped {drop_count} event(s) so far",
-                              file=sys.stderr)
+                        print(f"[notifier] queue full — dropped {drop_count} "
+                              f"event(s) so far ({path})", file=sys.stderr)
                         last_drop_log = now
         finally:
             proc.terminate()
             try: proc.wait(timeout=2)
             except Exception: proc.kill()
-        if not stop.is_set(): time.sleep(1)
+        if not stop.is_set() and not remove.is_set():
+            time.sleep(1)
+
+# How often the reader re-expands the PHPGUARD_LOG spec (picks up new files
+# matched by wildcard entries; also prunes files that stopped matching).
+LOG_RESCAN_SECONDS = 30.0
+
+def reader(q: queue.Queue, stop: threading.Event):
+    """Supervisor: keeps one tail thread per log file in the expanded
+    PHPGUARD_LOG spec and re-expands it every LOG_RESCAN_SECONDS."""
+    active: dict = {}  # path -> (thread, remove-event, procbox)
+    while not stop.is_set():
+        wanted = set(expand_log_spec())
+        for path in sorted(wanted):
+            if path not in active:
+                remove = threading.Event()
+                procbox: dict = {}
+                t = threading.Thread(target=tail_file,
+                                     args=(path, q, stop, remove, procbox),
+                                     daemon=True)
+                t.start()
+                active[path] = (t, remove, procbox)
+        # Prune files that stopped matching (wildcard entries only; literal
+        # paths always stay in the expansion).
+        for path in [p for p in active if p not in wanted]:
+            t, remove, procbox = active.pop(path)
+            remove.set()
+            proc = procbox.get("proc")
+            if proc is not None:
+                proc.terminate()   # unblock readline; the thread exits
+        stop.wait(LOG_RESCAN_SECONDS)
 
 def dedup_key(e: Event):
     return (e.func, e.ip, md_escape(e.rule), e.action)
@@ -474,9 +541,16 @@ def run_check() -> int:
         else:
             host = urlsplit(url).hostname or "?"
             print(f"  {name}: configured → https://{host}/…")
-    log_note = ("" if os.path.isfile(LOG_FILE)
-                else " — does not exist yet (tail -F waits for it)")
-    print(f"  PHPGUARD_LOG : {LOG_FILE}{log_note}")
+    print(f"  PHPGUARD_LOG : {LOG_SPEC}")
+    log_paths = expand_log_spec()
+    if log_paths:
+        for p in log_paths:
+            note = ("" if os.path.isfile(p)
+                    else " — does not exist yet (tail -F waits for it)")
+            print(f"    tailing: {p}{note}")
+    else:
+        print("    (no files match yet — wildcard entries are re-scanned "
+              f"every {int(LOG_RESCAN_SECONDS)} s)")
     errs = config_errors()
     if errs:
         print("\n✗ configuration is NOT ready:")
