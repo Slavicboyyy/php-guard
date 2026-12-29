@@ -1,6 +1,6 @@
 # php-guard — PHP 安全防护扩展
 
-**版本 0.0.2-alpha**
+**版本 0.0.3-alpha**
 **作者：** Wieslaw Golec (wieslawgolec@crazysales.com.au)  
 **仓库：** https://github.com/wieslawgolec/php-guard  
 **APT 仓库：** https://github.com/wieslawgolec/php-guard-apt  
