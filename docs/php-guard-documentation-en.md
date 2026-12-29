@@ -261,8 +261,8 @@ function    args_pattern
 Example:
 
 ```
-exec        (.*)(;|\||&&|\$\(|`)(.*)
-system      (.*)(;|\||&&|\$\(|`)(.*)
+exec        (.*)(;|\||&&|\$(|`)(.*)
+system      (.*)(;|\||&&|\$(|`)(.*)
 eval        (base64_decode|eval|system|exec|passthru)
 shell_exec  .*
 ```
@@ -358,7 +358,7 @@ The whole stringified argument string (raw and normalized) is bounded by `guard.
 ## Log Format
 
 ```
-[2026-12-24T15:00:00.123Z] | 12345 | 12345-1703250000123456 | 192.168.1.100 | example.com | /index.php | GET | Mozilla/5.0 | exec | ls \| grep foo | /var/www/app.php:42 | BLOCK\t(.*) (;|\||&&|\$\(|`)(.*)\t@index.php:12 >> handle@/var/www/app.php:38 >> exec@/var/www/app.php:42\tGET[cmd=shell_exec] POST[password=***]
+[2026-12-24T15:00:00.123Z] | 12345 | 12345-1703250000123456 | 192.168.1.100 | example.com | /index.php | GET | Mozilla/5.0 | exec | ls \| grep foo | /var/www/app.php:42 | BLOCK\t(.*) (;|\||&&|\$(|`)(.*)\t@index.php:12 >> handle@/var/www/app.php:38 >> exec@/var/www/app.php:42\tGET[cmd=shell_exec] POST[password=***]
 ```
 
 12 pipe-separated fields; the last field contains tab-separated values: `action`, `rule`, `backtrace`, then (only on BLOCK lines with `guard.log_request_vars=1`) the request-variable capture, and finally the referer (`HTTP_REFERER`, `-`/empty when absent).  The trailing tab fields are appended, never inserted, so the pipe-field count — and every parser written against it — is unchanged; older log lines simply have fewer trailing fields.
@@ -424,11 +424,11 @@ See `guard-notifier.py` and `notifier.env.example`. The notifier is a separate p
 Configuration (environment variables, see `notifier.env.example`):
 
 | Variable | Default | Meaning |
-|----------|---------|---------|
+|----------|---------|--------|
 | `WECOM_URL_BLOCK` | — (required) | Webhook for BLOCK events |
 | `WECOM_URL_ALLOW` | empty | Webhook for ALLOW events |
 | `WECOM_URL_LOG` | empty | Webhook for LOG events |
-| `PHPGUARD_LOG` | `/var/log/php-guard.log` | Guard log to tail |
+| `PHPGUARD_LOG` | `/var/log/php<version>-guard.log` | Guard log to tail (per PHP version — e.g. `/var/log/php8.6-guard.log`; the shipped sample config is templated with the package's PHP version) |
 | `MIN_ACTION` | `BLOCK` | Minimum action level to forward (`LOG` < `ALLOW` < `BLOCK`) |
 | `ALLOW_FUNC_FILTER` | empty | Comma list: only these functions produce ALLOW notices |
 | `DEDUP_WINDOW` / `BATCH_WINDOW` / `BATCH_MAX` | `300` / `15` / `30` | Dedup window (s), batch window (s), max events per batch |
@@ -449,6 +449,109 @@ Hardening built into the notifier:
 - **Exfil guard** — notices sent to an external webhook are minimized by default: args and backtraces are omitted, the URI query string is stripped, and secret-looking values are redacted.
 - **Markdown escaping** — every field interpolated into the WeCom markdown message is escaped, so a crafted `User-Agent`/`REMOTE_ADDR` cannot inject markdown into the admin's WeCom client.
 - **Backpressure** — a full internal queue drops events with a rate-limited warning instead of blocking or growing unbounded.
+
+### Installing as a systemd service (Ubuntu packages)
+
+The notifier is **not part of the deb package by default**. Plain
+`apt install php8.6-guard` places nothing notifier-related into `/etc`, and no
+service is enabled or started. The package ships the raw material under
+`/usr/share/php-guard/<version>/`:
+
+| File | Purpose |
+|------|--------|
+| `guard-notifier.py` | the notifier script (installed into `/etc/php-guard/<version>/` on opt-in) |
+| `notifier.env.example` | sample configuration (installed as `notifier.env` on opt-in; `@PHP_VER@` placeholders are substituted at package build time) |
+| `php<version>-guard-notifier.service` | the systemd unit, rendered for this PHP version |
+| `install-notifier.sh` | the installer/remover |
+
+To install the notifier **after** the package is installed (example for PHP 8.6):
+
+```bash
+sudo /usr/share/php-guard/8.6/install-notifier.sh
+```
+
+On success it installs:
+
+- `/etc/php-guard/8.6/guard-notifier.py` — the notifier script (mode 0755);
+- `/etc/php-guard/8.6/notifier.env` — the configuration, copied from the sample on first install only (mode 0600 — it holds your webhook keys; re-running the installer never overwrites it);
+- `/etc/systemd/system/php8.6-guard-notifier.service` — the unit (`/etc/systemd/system` because it is a locally administered unit, unlike `php8.6-fpm.service` which lives in `/usr/lib/systemd/system`) — **installed disabled**; nothing is enabled or started automatically.
+
+The installer then prints the information and the commands for the next steps: edit the configuration, send a test message, and `systemctl enable --now php8.6-guard-notifier`.
+
+The unit content:
+
+```ini
+[Unit]
+Description=php8.6-guard WeCom Webhook Notifier
+Documentation=https://github.com/wieslawgolec/php-guard#readme
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/php-guard/8.6/notifier.env
+ExecStart=/usr/bin/python3 /etc/php-guard/8.6/guard-notifier.py
+Restart=always
+RestartSec=5
+RestartPreventExitStatus=2
+User=root
+Group=root
+
+[Install]
+WantedBy=multi-user.target
+```
+
+#### Test mode and configuration check
+
+The notifier script itself has two operator-facing modes (plus the default daemon mode):
+
+| Mode | What it does | Exit codes |
+|------|--------------|------------|
+| `guard-notifier.py` (no arguments) | run the daemon (what the systemd service runs) | `2` on any configuration error |
+| `--test` | send one test message to **every configured webhook URL** (`WECOM_URL_BLOCK`, plus `WECOM_URL_ALLOW`/`WECOM_URL_LOG` when set) and report per-URL `errcode` — verifies the configured URLs work before you enable the service | `0` when all sends answered `errcode=0`; `1` when the configuration is invalid (nothing is sent) or any send failed |
+| `--check` | validate the configuration and print a report — no network, nothing sent | `0` when configured; `1` when not configured / invalid |
+| `--env-file FILE` | load the configuration from `FILE` instead of `notifier.env` next to the script | — |
+
+```bash
+sudo python3 /etc/php-guard/8.6/guard-notifier.py --check   # offline config validation
+sudo python3 /etc/php-guard/8.6/guard-notifier.py --test    # one test message per configured webhook
+```
+
+A webhook URL still containing the sample placeholder (`…key=YOUR_…_KEY`) counts as **not configured**.
+
+#### No restart loop on an unconfigured service
+
+The service checks its configuration before doing anything: a missing, empty or still-placeholder `WECOM_URL_BLOCK`, or any invalid webhook URL (non-`https`, credentials, host outside `NOTIFIER_ALLOWED_WEBHOOK_HOSTS`), makes the notifier print the problem to stderr (→ the journal) and exit with code **2**. The unit sets `RestartPreventExitStatus=2`, which stops `Restart=always` for that exit code — so starting the service before it is configured reports the problem once and stays stopped instead of restart-looping every 5 seconds:
+
+```bash
+sudo systemctl start php8.6-guard-notifier
+journalctl -u php8.6-guard-notifier     # shows exactly what to fix
+```
+
+Once the configuration is fixed (`--check` passes, `--test` succeeds), `systemctl start` (or `enable --now`) runs the daemon normally. Any other exit (crash, `SIGKILL`, …) still restarts after `RestartSec=5` as before.
+
+#### Managing the service
+
+```bash
+sudo systemctl start    php8.6-guard-notifier
+sudo systemctl stop     php8.6-guard-notifier
+sudo systemctl restart  php8.6-guard-notifier
+sudo systemctl status   php8.6-guard-notifier
+sudo systemctl enable   php8.6-guard-notifier    # start at boot
+sudo systemctl disable  php8.6-guard-notifier    # do not start at boot
+```
+
+#### Upgrades and removal
+
+- **Package upgrade** — the `php<version>-guard` postinst refreshes an already-installed notifier: the script and the unit are updated to the new package version, the operator's `notifier.env` is never touched, and a running service is restarted once (`try-restart`) to pick up the new script. A fresh package install without a previously installed notifier only prints a hint pointing at `install-notifier.sh`.
+- **Removing the package** — `apt remove php8.6-guard` does not remove an installed notifier (the script, config and unit are not dpkg-tracked files); the service keeps running harmlessly (no new guard lines are written once the extension is gone). Clean it up with:
+
+  ```bash
+  sudo /usr/share/php-guard/8.6/install-notifier.sh remove
+  ```
+
+  which stops/disables and deletes the unit and the script but **keeps** `notifier.env` (your webhook keys) — delete that file manually if you no longer need it.
+
+Translations of this subsection (PL/ZH) are follow-up work.
 
 ## Log-only visibility hooks (include/require, error_log)
 
