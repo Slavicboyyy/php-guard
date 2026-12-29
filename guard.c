@@ -33,7 +33,7 @@
 #include <sys/syscall.h>      /* SYS_getrandom (kernel >= 3.17) */
 #endif
 
-#define GUARD_VERSION "0.0.2-alpha"
+#define GUARD_VERSION "0.0.3-alpha"
 
 #define GUARD_MODE_NONE          0   /* extension effectively disabled */
 #define GUARD_MODE_DISABLED      GUARD_MODE_NONE
