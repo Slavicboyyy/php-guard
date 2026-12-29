@@ -551,8 +551,6 @@ sudo systemctl disable  php8.6-guard-notifier    # do not start at boot
 
   which stops/disables and deletes the unit and the script but **keeps** `notifier.env` (your webhook keys) — delete that file manually if you no longer need it.
 
-Translations of this subsection (PL/ZH) are follow-up work.
-
 ## Log-only visibility hooks (include/require, error_log)
 
 Two opt-in hooks extend the audit trail to the remaining RCE entry paths without taking any blocking decision:
